@@ -42,6 +42,59 @@ function harness() {
   };
 }
 (async()=>{
+  // 一键查套餐跟随归档勾选；日期可留空，结果按类型统计。
+  const batch = harness();
+  batch.run("startAccountInspection('plan_check')");
+  assert.equal(batch.element('inspectionScopeLabel').textContent, '已归档');
+  assert.equal(batch.element('inspectionStartTitle').textContent, '一键查套餐');
+  assert.equal(batch.element('inspectionDates').hidden, false);
+  batch.element('inspectionDateFrom').value = '';
+  batch.element('inspectionDateTo').value = '';
+  const batchSubmit = batch.run('submitAccountInspection({preventDefault(){}})');
+  assert.deepEqual(JSON.parse(batch.requests[1].options.body), {workers:4,archived:'only',mode:'plan_check',date_from:null,date_to:null});
+  assert.equal(batch.element('btnStartPlanBatch').disabled, true);
+  await batch.resolve(0, empty);
+  await batch.resolve(1, {ok:true}); await batchSubmit;
+  await batch.resolve(2, {active:null,total:1,items:[{id:2,mode:'plan_check',archived:'all',status:'completed',no_promo_count:7,date_from:'2026-12-01',date_to:'2026-12-03',promo_type_counts:{'plus · 100%优惠':3,'go · 50%优惠':2,'<img onerror=x>':1}}]});
+  assert.match(batch.element('inspectionHistoryContent').innerHTML, /无优惠资格/);
+  assert.match(batch.element('inspectionHistoryContent').innerHTML, />7<\/span>/);
+  assert.match(batch.element('inspectionHistoryContent').innerHTML, /一键查套餐/);
+  assert.match(batch.element('inspectionHistoryContent').innerHTML, /创建日期：2026-12-01 ～ 2026-12-03/);
+  assert.match(batch.element('inspectionHistoryContent').innerHTML, /plus · 100%优惠：<strong[^>]*>3/);
+  assert.match(batch.element('inspectionHistoryContent').innerHTML, /go · 50%优惠：<strong[^>]*>2/);
+  assert.match(batch.element('inspectionHistoryContent').innerHTML, /&lt;img onerror=x&gt;/);
+  assert.doesNotMatch(batch.element('inspectionHistoryContent').innerHTML, /<img onerror=x>/);
+  // 空分类不等于无优惠资格，兼容未知、失败、未完成与旧记录。
+  for (const row of [
+    {status:'completed',plan_success_count:1,no_promo_count:0,promo_type_counts:{}},
+    {status:'completed',plan_success_count:1,no_promo_count:1,promo_type_counts:{}},
+    {status:'running',plan_success_count:0,promo_type_counts:{}},
+    {status:'completed',plan_failed_count:1,promo_type_counts:{}},
+  ]) {
+    const unknown = harness();
+    await unknown.resolve(0,{active:null,total:1,items:[{id:8,mode:'plan_check',total_count:1,...row}]});
+    const markup = unknown.element('inspectionHistoryContent').innerHTML;
+    assert.match(markup,/暂无已确认优惠/);
+    assert.doesNotMatch(markup,/>暂无优惠</);
+  }
+  const legacyPlan = harness();
+  await legacyPlan.resolve(0,{active:null,total:1,items:[{id:7,mode:'plan_check',status:'completed'}]});
+  assert.match(legacyPlan.element('inspectionHistoryContent').innerHTML,/旧任务未统计/);
+  const dates = harness();
+  dates.run('SHOW_ARCHIVED_ACCOUNTS=false');
+  dates.run("startAccountInspection('plan_check')");
+  assert.equal(dates.element('inspectionScopeLabel').textContent, '未归档');
+  dates.element('inspectionDateFrom').value = '2026-12-02';
+  dates.element('inspectionDateTo').value = '2026-12-01';
+  await dates.run('submitAccountInspection({preventDefault(){}})');
+  assert.equal(dates.requests.length, 1);
+  assert.match(dates.toasts[0], /开始日期/);
+  dates.element('inspectionDateTo').value = '2026-12-03';
+  void dates.run('submitAccountInspection({preventDefault(){}})');
+  assert.equal(JSON.parse(dates.requests[1].options.body).archived,'0');
+  assert.equal(JSON.parse(dates.requests[1].options.body).date_from,'2026-12-02');
+  assert.equal(JSON.parse(dates.requests[1].options.body).date_to,'2026-12-03');
+
   // 范围以打开弹窗时为准；启动前/期间旧 GET 不能解锁，丢弃后立即补读。
   const h=harness();
   h.run('startAccountInspection()');
@@ -150,7 +203,7 @@ function harness() {
   assert.equal(details.element('inspectionFailuresRefresh').disabled,false);
   details.run('refreshInspectionFailures()');
   await details.resolve(6,{task:{archived:'0'},total:0,details_available:true,items:[]});
-  assert.match(details.element('inspectionFailuresContent').innerHTML,/暂无查活失败或已废跳过记录/);
+  assert.match(details.element('inspectionFailuresContent').innerHTML,/暂无查活失败、套餐失败或已废跳过记录/);
   assert.equal(details.timers.size,0);
 
   // 同页 DOM 不变时跳过重建；有变化保留阅读位置，翻页重置。
@@ -202,6 +255,16 @@ function harness() {
   await deletion.resolve(4,{task:{archived:'0'},details_available:true,total:2,
     items:[{account_id:1,email:'dead@example.test',status:'deactivated_skipped',error:'已废跳过'}]});
   assert.match(deletion.element('inspectionFailuresContent').innerHTML,/已废跳过/);
+
+  const planFailure=harness();
+  await planFailure.resolve(0,{active:null,total:1,items:[{id:9,mode:'plan_check',status:'completed',
+    total_count:1,checked_count:1,live_failed_count:0,plan_failed_count:1,plan_failure_details_count:1}]});
+  assert.match(planFailure.element('inspectionHistoryContent').innerHTML,/失败详情（1）/);
+  planFailure.run('openInspectionFailures(9)');
+  await planFailure.resolve(1,{task:{archived:'0'},details_available:true,total:1,
+    items:[{account_id:1,email:'plan@example.test',status:'plan_check_failed',error:'HTTP 503 <script>'}]});
+  assert.match(planFailure.element('inspectionFailuresContent').innerHTML,/套餐查询失败/);
+  assert.match(planFailure.element('inspectionFailuresContent').innerHTML,/HTTP 503 &lt;script&gt;/);
 
   const initial=harness();await initial.reject(0,new Error('offline'));
   assert.match(initial.element('inspectionHistoryContent').innerHTML,/暂时无法读取/);

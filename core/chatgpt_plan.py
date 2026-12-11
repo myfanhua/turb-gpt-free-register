@@ -252,8 +252,9 @@ def parse_accounts_check(data: dict, *, token: str = "") -> dict:
     account = item.get("account") or {}
     entitlement = item.get("entitlement") or {}
     last_sub = item.get("last_active_subscription") or {}
-    eligible_promo_campaigns = item.get("eligible_promo_campaigns") or {}
+    eligible_promo_campaigns = item.get("eligible_promo_campaigns")
     plus_campaign = eligible_promo_campaigns.get("plus") if isinstance(eligible_promo_campaigns, dict) else None
+    plus_campaign = plus_campaign if isinstance(plus_campaign, dict) else None
     plus_meta = (plus_campaign or {}).get("metadata") or {}
     discount = plus_meta.get("discount") or {}
     duration = plus_meta.get("duration") or {}
@@ -266,11 +267,12 @@ def parse_accounts_check(data: dict, *, token: str = "") -> dict:
 
     # 保留 Free 账号返回的全部促销活动，供前端查看详情；Plus 资格判定仍然
     # 只使用上面的 eligible_promo_campaigns.plus，保持原有语义不变。
-    promo_campaigns = {}
-    if is_free and isinstance(eligible_promo_campaigns, dict):
-        for campaign_key, campaign in eligible_promo_campaigns.items():
-            if isinstance(campaign, dict):
-                promo_campaigns[str(campaign_key)] = campaign
+    # 字段缺失或格式不完整时保留未知，不能当成明确无优惠。
+    promo_known = isinstance(eligible_promo_campaigns, dict) and all(
+        isinstance(value, dict) for value in eligible_promo_campaigns.values())
+    promo_campaigns = {} if promo_known else None
+    if is_free and promo_known:
+        promo_campaigns = {str(key): value for key, value in eligible_promo_campaigns.items()}
 
     offers = ((item.get("eligible_offers") or {}).get("offers") or [])
     eligible_offer_ids = [o.get("id") for o in offers if isinstance(o, dict) and o.get("id")]

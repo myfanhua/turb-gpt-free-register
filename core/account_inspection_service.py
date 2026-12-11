@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""本地 AT 过期巡检；仅失效账号调用查活（同会话自动查套餐）。"""
+"""账号巡检与批量查套餐；AT 失效时查活并复用同会话查询套餐。"""
 from __future__ import annotations
 
 import logging
@@ -12,7 +12,7 @@ from contextlib import contextmanager
 
 from core.inspection_lease import acquire_inspection_lease
 
-from core import db, live_check_service
+from core import db, live_check_service, plan_check_service
 from core.chatgpt_plan import decode_jwt_payload_unverified, normalize_token
 
 logger = logging.getLogger(__name__)
@@ -59,11 +59,36 @@ class InspectionStopped(RuntimeError):
     """持久化任务已结束，旧 worker 不再执行后续阶段。"""
 
 
+
+def _promo_types(result: dict) -> set[str]:
+    """按套餐和优惠力度分类；同一账号同一类型只计一次。"""
+    campaigns = result.get("eligible_promo_campaigns")
+    if not result.get("ok") or not isinstance(campaigns, dict):
+        return set()
+    types = set()
+    for plan, campaign in campaigns.items():
+        if not isinstance(campaign, dict):
+            continue
+        meta = campaign.get("metadata")
+        meta = meta if isinstance(meta, dict) else {}
+        discount = meta.get("discount")
+        percentage = discount.get("percentage") if isinstance(discount, dict) else None
+        if type(percentage) in (int, float) and 0 < percentage <= 100:
+            label = f"{percentage:g}%优惠"
+        else:
+            label = str(meta.get("promotion_type_label") or meta.get("promotion_type") or "未知优惠力度")
+        types.add(f"{plan} · {label}")
+    return types
+
+
 def _run(run: dict) -> None:
     # 每个 ID 只进入一次共享迭代器；领取与统计各自加锁。
     account_ids = list(dict.fromkeys(run["account_ids"]))
     run["account_ids"] = account_ids
     run["total_count"] = len(account_ids)
+    run.setdefault("plan_failure_details_count", 0)
+    run.setdefault("promo_type_counts", {})
+    run.setdefault("no_promo_count", 0)
     run.setdefault("skipped_count", 0)
     run.setdefault("deactivated_skipped_count", 0)
     pending = iter(account_ids)
@@ -76,9 +101,15 @@ def _run(run: dict) -> None:
         if not saved:
             raise InspectionStopped("巡检任务已结束或被中断")
 
-    def record(*, failure=None, **counts):
+    def record(*, failure=None, plan_result=None, **counts):
         with stats_lock:
             previous = {key: run[key] for key in counts}
+            if plan_result is not None:
+                previous["promo_type_counts"] = run["promo_type_counts"]
+                updated = run["promo_type_counts"].copy()
+                for promo_type in _promo_types(plan_result):
+                    updated[promo_type] = updated.get(promo_type, 0) + 1
+                run["promo_type_counts"] = updated
             for key, value in counts.items():
                 run[key] += value
             try:
@@ -101,9 +132,31 @@ def _run(run: dict) -> None:
             ))
             return
         invalid = token_needs_refresh(account.get("access_token", ""))
-        record(checked_count=1, invalid_count=int(invalid))
-        if not invalid:
+        plan_mode = run.get("mode") == "plan_check"
+        if not plan_mode:
+            record(checked_count=1, invalid_count=int(invalid))
+        if not invalid and not plan_mode:
             return
+        if not invalid:
+            try:
+                queued = plan_check_service.enqueue_account_plan_check(
+                    account_id=account_id, email=account.get("email", ""),
+                    access_token=account.get("access_token", ""), trigger="bulk_plan",
+                    return_future=True, executor=stage_executor,
+                )
+                plan_result = queued["future"].result() if queued.get("accepted") else {"ok": False, "error": queued.get("error") or "套餐查询入队被拒绝"}
+            except Exception as exc:
+                logger.exception("批量套餐查询异常 account_id=%s", account_id)
+                plan_result = {"ok": False, "error": f"{type(exc).__name__}: {str(exc)[:1500]}"}
+            if not plan_result.get("needs_live_check"):
+                ok = bool(plan_result.get("ok"))
+                failure = None if ok else dict(account_id=account_id, email=account.get("email", ""),
+                                              status="plan_check_failed", error=plan_result.get("error") or "套餐查询失败，未返回具体原因")
+                record(failure=failure, plan_result=plan_result,
+                       **{"plan_success_count" if ok else "plan_failed_count": 1},
+                       checked_count=1, plan_failure_details_count=int(not ok),
+                       no_promo_count=int(ok and plan_result.get("eligible_promo_campaigns") == {}))
+                return
         try:
             live_result = _check_live(account, stage_executor)
         except Exception as exc:
@@ -111,13 +164,21 @@ def _run(run: dict) -> None:
             live_result = {"ok": False, "status": "error", "error": f"{type(exc).__name__}: {str(exc)[:1500]}"}
         live_ok = bool(live_result.get("ok"))
         counts = {"live_success_count" if live_ok else "live_failed_count": 1}
+        if plan_mode:
+            counts.update(checked_count=1, invalid_count=1)
         if live_ok:
             plan_ok = bool((live_result.get("plan_result") or {}).get("ok"))
             counts["plan_success_count" if plan_ok else "plan_failed_count"] = 1
+            if plan_mode:
+                counts["no_promo_count"] = int(plan_ok and live_result["plan_result"].get("eligible_promo_campaigns") == {})
         failure = None if live_ok else dict(account_id=account_id, email=account.get("email", ""),
                                             status=live_result.get("status") or "failed",
                                             error=live_result.get("error") or "查活失败，未返回具体原因")
-        record(failure=failure, **counts)
+        if plan_mode and live_ok and not plan_ok:
+            counts["plan_failure_details_count"] = 1
+            failure = dict(account_id=account_id, email=account.get("email", ""), status="plan_check_failed",
+                           error=(live_result.get("plan_result") or {}).get("error") or "查活成功后套餐查询失败，未返回具体原因")
+        record(failure=failure, plan_result=live_result.get("plan_result") if plan_mode and live_ok else None, **counts)
 
     def worker(stage_executor):
         while True:
@@ -206,8 +267,21 @@ def list_inspections(limit: int = 50, offset: int = 0) -> dict:
             lease.close()
 
 
-def start_inspection(workers: int = DEFAULT_WORKERS, archived: str | bool = "0") -> tuple[dict, bool]:
+def start_inspection(workers: int = DEFAULT_WORKERS, archived: str | bool = "0", *,
+                     mode: str = "inspection", date_from: str | None = None, date_to: str | None = None) -> tuple[dict, bool]:
     workers = validate_workers(workers)
+    if mode not in ("inspection", "plan_check"):
+        raise ValueError("任务类型无效")
+    for value in (date_from, date_to):
+        if value is not None and (not isinstance(value, str) or len(value) != 10):
+            raise ValueError("创建日期必须为 YYYY-MM-DD")
+        if value is not None:
+            try:
+                datetime.strptime(value, "%Y-%m-%d")
+            except ValueError:
+                raise ValueError("创建日期必须为 YYYY-MM-DD") from None
+    if date_from and date_to and date_from > date_to:
+        raise ValueError("开始日期不能晚于结束日期")
     if type(archived) is bool:
         archived = "only" if archived else "0"
     if not isinstance(archived, str) or archived not in ("0", "only", "all"):
@@ -219,7 +293,8 @@ def start_inspection(workers: int = DEFAULT_WORKERS, archived: str | bool = "0")
     submitted = False
     try:
         _recover_orphaned_inspections()
-        run, created = db.create_account_inspection(workers=workers, archived=archived)
+        options = {"mode": mode, "date_from": date_from, "date_to": date_to} if mode != "inspection" or date_from or date_to else {}
+        run, created = db.create_account_inspection(workers=workers, archived=archived, **options)
         if created:
             try:
                 future = _EXECUTOR.submit(_run_with_lease, run.copy(), lease)

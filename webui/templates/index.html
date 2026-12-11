@@ -2286,6 +2286,7 @@
       <div class="jobs-toolbar-v2" id="accountsToolbarV2">
         <div class="acc-v2-btn-group">
           <span class="acc-v2-btn-group-title">套餐/提链</span>
+<button type="button" class="jobs-tb-btn" id="btnStartPlanBatch" onclick="startAccountInspection('plan_check')" title="按当前归档范围及创建日期查询套餐，AT 失效自动查活">一键查套餐</button>
 <button type="button" class="jobs-tb-btn" id="btnStartInspection" onclick="startAccountInspection()" title="按当前归档筛选巡检账号：本地解析 AT，失效后自动查活及查套餐">一键巡检</button>
 <button type="button" class="jobs-tb-btn" onclick="openInspectionHistory()">巡检历史</button>
           <button type="button" class="jobs-tb-btn jobs-tb-btn--primary" id="btnCheckSelectedLiveV2" onclick="checkSelectedLive()" title="重新登录选中账号；成功且未封号则标记正常，并刷新最新 AT/accessToken">查活</button>

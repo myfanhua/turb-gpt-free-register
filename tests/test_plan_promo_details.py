@@ -34,6 +34,24 @@ class PlanPromoDetailsTests(unittest.TestCase):
         self.assertEqual(self.parse(campaigns, "plus")["eligible_promo_campaigns"], {})
         self.assertEqual(self.parse({})["eligible_promo_campaigns"], {})
 
+    def test_missing_or_malformed_promo_stays_unknown_in_parser_and_storage(self):
+        for item in ({'account': {'plan_type': 'free'}},
+                     {'account': {'plan_type': 'free'}, 'eligible_promo_campaigns': None},
+                     {'account': {'plan_type': 'free'}, 'eligible_promo_campaigns': []},
+                     {'account': {'plan_type': 'free'}, 'eligible_promo_campaigns': {'plus': 'bad'}}):
+            with self.subTest(item=item):
+                result = parse_accounts_check({'accounts': {'default': item}})
+                self.assertIsNone(result['eligible_promo_campaigns'])
+                row = {'id': 1, 'email': 'unknown@example.test', 'eligible_promo_campaigns': {}}
+                @contextmanager
+                def account_for_update(*args, **kwargs):
+                    yield row
+                with patch.object(db, '_account_for_update', side_effect=account_for_update):
+                    db.update_account_plan_check(acc_id=1, result=result)
+                self.assertIsNone(row['eligible_promo_campaigns'])
+                self.assertFalse(db._account_matches_plan_filter(row, 'free_no_trial'))
+        self.assertEqual(self.parse({})['eligible_promo_campaigns'], {})
+
     def test_persistence_list_polling_and_failure_preservation(self):
         rows = [{"id": 1, "email": "test@example.test"}]
         result = self.parse({"go": {"id": "go-offer"}})

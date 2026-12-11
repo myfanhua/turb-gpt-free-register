@@ -1636,7 +1636,7 @@ def update_account_plan_check(acc_id: int | None = None, email: str | None = Non
             row["plus_trial_duration_num_periods"] = result.get("plus_trial_duration_num_periods")
             row["plus_trial_duration_period"] = result.get("plus_trial_duration_period")
             row["eligible_offer_ids"] = result.get("eligible_offer_ids") or []
-            row["eligible_promo_campaigns"] = result.get("eligible_promo_campaigns") or {}
+            row["eligible_promo_campaigns"] = result.get("eligible_promo_campaigns")
             row["plan_last_success_at"] = result.get("checked_at") or _now()
             row["plan_last_success_result_json"] = json.dumps(result, ensure_ascii=False)
         row["plan_check_proxy_mode"] = result.get("proxy_mode")
@@ -3991,7 +3991,8 @@ def _inspection_payload(run):
     return json.dumps({k: v for k, v in run.items() if k != "account_ids"}, ensure_ascii=False)
 
 
-def create_account_inspection(account_ids: list[int] | None = None, workers: int = 3, archived: str = "0") -> tuple[dict, bool]:
+def create_account_inspection(account_ids: list[int] | None = None, workers: int = 3, archived: str = "0", *,
+                              mode: str = "inspection", date_from: str | None = None, date_to: str | None = None) -> tuple[dict, bool]:
     if account_ids is not None:
         account_ids = list(dict.fromkeys(int(account_id) for account_id in account_ids))
     with closing(_inspection_conn()) as conn, conn:
@@ -4006,15 +4007,24 @@ def create_account_inspection(account_ids: list[int] | None = None, workers: int
         if account_ids is None:
             # 与任务占用处于同一事务中，避免 OFFSET 分页遇到新增/归档/删除时漏账号。
             sql = "SELECT id FROM accounts"
-            params = ()
+            where, params = [], []
             if archived != "all":
-                sql += " WHERE archived=?"
-                params = (int(archived == "only"),)
+                where.append("archived=?")
+                params.append(int(archived == "only"))
+            if date_from:
+                where.append("created_at >= ?")
+                params.append(date_from + "T00:00:00")
+            if date_to:
+                where.append("created_at <= ?")
+                params.append(date_to + "T23:59:59.999999")
+            if where:
+                sql += " WHERE " + " AND ".join(where)
             account_ids = [row[0] for row in conn.execute(sql + " ORDER BY id DESC", params)]
-        run = dict(status="queued", workers=workers, archived=archived, created_at=_now(), finished_at=None,
+        run = dict(status="queued", workers=workers, archived=archived, mode=mode,
+                   date_from=date_from, date_to=date_to, no_promo_count=0, promo_type_counts={}, created_at=_now(), finished_at=None,
                    total_count=len(account_ids), checked_count=0, skipped_count=0, deactivated_skipped_count=0, invalid_count=0,
                    live_success_count=0, live_failed_count=0,
-                   plan_success_count=0, plan_failed_count=0, error="",
+                   plan_success_count=0, plan_failed_count=0, plan_failure_details_count=0, error="",
                    failure_details_available=True, account_ids=account_ids)
         cursor = conn.execute("INSERT INTO account_inspections(status,payload) VALUES (?,?)", (run["status"], _inspection_payload(run)))
         run["id"] = cursor.lastrowid

@@ -868,7 +868,8 @@ def create_app(auth_code: str | None = None) -> Flask:
         try:
             run, created = account_inspection_service.start_inspection(
                 workers=(data or {}).get("workers", account_inspection_service.DEFAULT_WORKERS),
-                archived=(data or {}).get("archived", "0"))
+                archived=(data or {}).get("archived", "0"),
+                **({key: data[key] for key in ("mode", "date_from", "date_to") if key in data} if data else {}))
         except ValueError as exc:
             return jsonify({"ok": False, "error": str(exc)}), 400
         return jsonify({"ok": created, "task": run,

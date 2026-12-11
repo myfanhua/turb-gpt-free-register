@@ -73,15 +73,22 @@
 <dialog id="inspectionStartDialog" class="inspection-dialog inspection-dialog--start" aria-labelledby="inspectionStartTitle">
   <form onsubmit="submitAccountInspection(event)">
     <div class="inspection-header">
-      <div class="inspection-heading"><h3 id="inspectionStartTitle">启动账号巡检</h3><p>本地检查 AT，按需查活并更新套餐</p></div>
+      <div class="inspection-heading"><h3 id="inspectionStartTitle">启动账号巡检</h3><p>本地检查 AT；一键查套餐会查询范围内每个可用账号</p></div>
       <button class="inspection-btn inspection-close" type="button" aria-label="关闭启动巡检弹窗" onclick="document.getElementById('inspectionStartDialog').close()">×</button>
     </div>
     <div class="inspection-body">
       <div class="inspection-notice"><span>巡检范围：<strong id="inspectionScopeLabel">未归档账号</strong></span><span>该范围内全部账号，不受其他筛选条件影响。</span></div>
+      <div id="inspectionDates" hidden>
+        <label class="inspection-field" for="inspectionDateFrom">账号创建日期（开始，含当天）</label>
+        <input type="date" id="inspectionDateFrom">
+        <label class="inspection-field" for="inspectionDateTo">账号创建日期（结束，含当天）</label>
+        <input type="date" id="inspectionDateTo">
+        <p class="inspection-hint">日期留空查询当前归档范围内全部账号；勾选归档只查已归档，未勾选只查未归档；仅成功且明确无任何套餐优惠的账号计入无优惠资格，查询失败不计入。</p>
+      </div>
       <label class="inspection-field" for="inspectionWorkers">并发线程数</label>
       <input id="inspectionWorkers" name="workers" type="number" min="1" max="32" step="1" value="3" required aria-describedby="inspectionWorkersHint">
       <p id="inspectionWorkersHint" class="inspection-hint">支持 1–32 个线程，默认 3 个。每个账号在本次任务中只执行一次；已有任务未结束时不能重复启动。</p>
-      <p class="inspection-hint">已废账号直接跳过；AT 失效 → 自动查活 → 同会话查套餐</p>
+      <p class="inspection-hint">已废账号直接跳过；AT 失效或套餐接口返回过期 → 自动查活 → 同会话查套餐</p>
     </div>
     <div class="inspection-footer"><span>执行结果将保存在巡检历史中</span><div class="inspection-footer-actions">
       <button class="inspection-btn" type="button" onclick="document.getElementById('inspectionStartDialog').close()">取消</button>
@@ -92,13 +99,13 @@
 <dialog id="inspectionHistoryDialog" class="inspection-dialog" aria-labelledby="inspectionHistoryTitle">
   <div class="inspection-header">
     <span class="inspection-icon" aria-hidden="true"><svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M9 5H6a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7a2 2 0 0 0-2-2h-3"/><rect x="9" y="2" width="6" height="6" rx="2"/><path d="m8 14 3 3 5-6"/></svg></span>
-    <div class="inspection-heading"><h3 id="inspectionHistoryTitle">账号巡检历史</h3><p>查看任务进度与结果 · 每 5 秒自动更新</p></div>
+    <div class="inspection-heading"><h3 id="inspectionHistoryTitle">巡检 / 查套餐历史</h3><p>查看任务进度与结果 · 每 5 秒自动更新</p></div>
     <button class="inspection-btn" id="inspectionRefresh" type="button" onclick="refreshInspectionHistory()">刷新</button>
     <button class="inspection-btn inspection-close" type="button" aria-label="关闭巡检历史" onclick="document.getElementById('inspectionHistoryDialog').close()">×</button>
   </div>
   <div class="inspection-body">
-    <div class="inspection-notice"><strong>本地检查 → 失效查活 → 同会话查套餐</strong><span>范围跟随启动时的归档筛选，不受其他列表筛选影响。</span>
-      <details><summary>统计口径与巡检规则</summary><p>仅本地解析 JWT exp；过期、缺失或无法解析的 AT 视为失效。查活成功后复用同一会话自动查套餐，巡检不会重复查询；入队被拒绝也计入对应失败数。执行前已删除或已标记为已废的账号计为跳过，不计为 AT 失效；已废账号保存到失败详情，但不计为实际查活失败。</p></details>
+    <div class="inspection-notice"><strong>本地检查 → 失效查活 → 同会话查套餐</strong><span>巡检范围跟随归档筛选；一键查套餐在当前归档范围内按创建日期筛选，留空为该范围全部，失效时自动查活。</span>
+      <details><summary>统计口径与巡检规则</summary><p>优惠类型按套餐及优惠力度分别统计账号数；同一账号有多种优惠时分别计入，失败结果不计入，旧任务不从账号当前状态补算。仅本地解析 JWT exp；过期、缺失或无法解析的 AT 视为失效。查活成功后复用同一会话自动查套餐，巡检不会重复查询；入队被拒绝也计入对应失败数；一键查套餐按账号完成后更新进度和统计，失败原因随本次任务保存。执行前已删除或已标记为已废的账号计为跳过，不计为 AT 失效；已废账号保存到失败详情，但不计为实际查活失败。</p></details>
     </div>
     <div id="inspectionHistoryContent" aria-live="polite"><div class="inspection-empty"><strong>正在加载巡检记录…</strong><p>请稍候</p></div></div>
   </div>
@@ -109,7 +116,7 @@
 </dialog>
 <dialog id="inspectionFailuresDialog" class="inspection-dialog" aria-labelledby="inspectionFailuresTitle">
   <div class="inspection-header">
-    <div class="inspection-heading"><h3 id="inspectionFailuresTitle">查活失败详情</h3><p id="inspectionFailuresSubtitle">按巡检任务保存，不受后续查活和账号删除影响</p></div>
+    <div class="inspection-heading"><h3 id="inspectionFailuresTitle">查活 / 套餐失败详情</h3><p id="inspectionFailuresSubtitle">按巡检任务保存，不受后续查活和账号删除影响</p></div>
     <button class="inspection-btn" id="inspectionFailuresRefresh" type="button" onclick="refreshInspectionFailures()">刷新</button>
     <button class="inspection-btn inspection-close" type="button" aria-label="关闭失败详情" onclick="document.getElementById('inspectionFailuresDialog').close()">×</button>
   </div>
@@ -121,6 +128,7 @@
 </dialog>
 <script>
 let inspectionArchived = '0';
+let inspectionMode = 'inspection';
 function inspectionScopeName(archived) {
   return archived === 'only' ? '已归档' : (archived === 'all' ? '全部账号' : '未归档');
 }
@@ -174,11 +182,17 @@ function inspectionButtonState() {
     btn.disabled = inspectionStarting || inspectionActive || inspectionUncertain;
     btn.textContent = inspectionUncertain ? '状态待确认…' : (inspectionActive ? '巡检进行中…' : (inspectionStarting ? '正在启动…' : '一键巡检'));
   }
+  const planButton = document.getElementById('btnStartPlanBatch');
+  if (planButton) planButton.disabled = inspectionStarting || inspectionActive || inspectionUncertain;
   document.getElementById('btnConfirmInspection').disabled = inspectionStarting || inspectionActive || inspectionUncertain;
 }
-function startAccountInspection() {
+function startAccountInspection(mode = 'inspection') {
   if (inspectionStarting || inspectionActive || inspectionUncertain) return;
+  inspectionMode = mode;
   inspectionArchived = SHOW_ARCHIVED_ACCOUNTS ? 'only' : '0';
+  document.getElementById('inspectionDates').hidden = mode !== 'plan_check';
+  document.getElementById('inspectionStartTitle').textContent = mode === 'plan_check' ? '一键查套餐' : '启动账号巡检';
+  document.getElementById('btnConfirmInspection').textContent = mode === 'plan_check' ? '开始查套餐' : '开始巡检';
   document.getElementById('inspectionScopeLabel').textContent = inspectionScopeName(inspectionArchived);
   document.getElementById('inspectionStartDialog').showModal();
 }
@@ -190,17 +204,26 @@ async function submitAccountInspection(event) {
     showToast('线程数必须为 1–32 的整数');
     return;
   }
+  const options = {workers, archived:inspectionArchived};
+  if (inspectionMode === 'plan_check') {
+    options.mode = 'plan_check';
+    options.date_from = document.getElementById('inspectionDateFrom').value || null;
+    options.date_to = document.getElementById('inspectionDateTo').value || null;
+    if (options.date_from && options.date_to && options.date_from > options.date_to) {
+      showToast('开始日期不能晚于结束日期'); return;
+    }
+  }
   inspectionStateVersion++; // 丢弃启动前发出的旧轮询结果，避免错误解锁按钮。
   inspectionStarting = true;
   inspectionButtonState();
   try {
-    await inspectionRequest('/api/accounts/inspections', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify({workers, archived:inspectionArchived})});
+    await inspectionRequest('/api/accounts/inspections', {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(options)});
     inspectionStateVersion++; // 启动期间发出的 GET 也可能尚未看到新任务。
     document.getElementById('inspectionStartDialog').close();
     inspectionActive = true;
     inspectionPage = 1;
     document.getElementById('inspectionHistoryDialog').showModal();
-    showToast('巡检已启动');
+    showToast(inspectionMode === 'plan_check' ? '查套餐任务已启动' : '巡检已启动');
   } catch (e) {
     // 请求超时/断连不代表服务端没有创建任务；先查明状态，不能盲目再次提交。
     inspectionUncertain = true;
@@ -273,26 +296,31 @@ async function refreshInspectionHistory() {
     inspectionButtonState();
     if (wasActive && !inspectionActive) { loadAccounts(); loadSummary(); }
     const names = {queued:'排队中',running:'进行中',completed:'已完成',failed:'失败',interrupted:'已中断'};
-    const heads = ['任务', '账号范围', '开始 / 结束时间', '状态', '线程', '检查进度', 'AT 失效', '查活结果', '套餐结果'];
+    const heads = ['任务', '账号范围', '开始 / 结束时间', '状态', '线程', '检查进度', 'AT 失效', '查活结果', '套餐结果', '无优惠资格', '各优惠类型账号数'];
     const rows = data.items.map(r => {
       const checked = inspectionCount(r.checked_count), total = inspectionCount(r.total_count), skipped = inspectionCount(r.skipped_count);
       const progress = total ? Math.min(100, Math.round((checked + skipped) / total * 100)) : (r.status === 'completed' ? 100 : 0);
+      const failures = inspectionCount(r.live_failed_count) + inspectionCount(r.deactivated_skipped_count) + inspectionCount(r.plan_failure_details_count);
       const statusClass = Object.prototype.hasOwnProperty.call(names, r.status) ? r.status : 'unknown';
       const cells = [
-        `<span class="inspection-number">#${esc(r.id)}</span>`,
-        `<span class="inspection-pill inspection-scope">${inspectionScopeName(r.archived || '0')}</span>`,
+        `<span class="inspection-number">#${esc(r.id)}</span><span class="inspection-sub">${r.mode === 'plan_check' ? '一键查套餐' : '巡检'}</span>`,
+        `<span class="inspection-pill inspection-scope">${inspectionScopeName(r.archived || '0')}</span><span class="inspection-sub">创建日期：${esc(r.date_from || '不限')} ～ ${esc(r.date_to || '不限')}</span>`,
         `${inspectionTime(r.created_at)}<span class="inspection-sub">结束：${esc(r.finished_at ? String(r.finished_at).replace('T', ' ') : '—')}</span>`,
         `<span class="inspection-pill inspection-pill--${statusClass}">${esc(names[r.status] || r.status)}</span>`,
         `<span class="inspection-number">${inspectionCount(r.workers) || 1}</span>`,
         `<span class="inspection-number">${checked} / ${total}</span><div class="inspection-progress" aria-hidden="true"><span style="width:${progress}%"></span></div><span class="inspection-sub">跳过 ${skipped} 个（已废 ${inspectionCount(r.deactivated_skipped_count)}）</span>`,
         `<span class="inspection-number ${inspectionCount(r.invalid_count) ? 'inspection-failure' : ''}">${inspectionCount(r.invalid_count)}</span>`,
         inspectionResultCounts(r.live_success_count, r.live_failed_count) +
-          ((inspectionCount(r.live_failed_count) + inspectionCount(r.deactivated_skipped_count)) && Number.isSafeInteger(Number(r.id)) && Number(r.id) > 0
-            ? `<button class="inspection-btn inspection-detail-link" type="button" onclick="openInspectionFailures(${Number(r.id)})">失败详情（${inspectionCount(r.live_failed_count) + inspectionCount(r.deactivated_skipped_count)}）</button>` : ''),
+          (failures && Number.isSafeInteger(Number(r.id)) && Number(r.id) > 0
+            ? `<button class="inspection-btn inspection-detail-link" type="button" onclick="openInspectionFailures(${Number(r.id)})">失败详情（${failures}）</button>` : ''),
         inspectionResultCounts(r.plan_success_count, r.plan_failed_count),
+        r.mode === 'plan_check' ? `<span class="inspection-number">${inspectionCount(r.no_promo_count)}</span>` : '—',
+        r.mode === 'plan_check' ? (r.promo_type_counts
+          ? (Object.entries(r.promo_type_counts).sort(([a], [b]) => a.localeCompare(b)).map(([type, count]) => `<span class="inspection-sub">${esc(type)}：<strong class="inspection-number">${inspectionCount(count)}</strong></span>`).join('') || '暂无已确认优惠')
+          : '旧任务未统计') : '—',
       ];
       return `<tr>${cells.map(c => `<td>${c}</td>`).join('')}</tr>` +
-        (r.error ? `<tr class="inspection-error"><td colspan="9">任务提示：${esc(r.error)}</td></tr>` : '');
+        (r.error ? `<tr class="inspection-error"><td colspan="11">任务提示：${esc(r.error)}</td></tr>` : '');
     }).join('');
     renderInspectionContent(document.getElementById('inspectionHistoryContent'), rows
       ? `<div class="inspection-table-wrap"><table class="inspection-table"><caption style="position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)">账号巡检任务记录及各阶段统计</caption><thead><tr>${heads.map(h=>`<th scope="col">${h}</th>`).join('')}</tr></thead><tbody>${rows}</tbody></table></div>`
@@ -332,7 +360,7 @@ function openInspectionFailures(taskId) {
   document.getElementById('inspectionFailuresSubtitle').textContent = '按巡检任务保存，不受后续查活和账号删除影响';
   document.getElementById('inspectionFailuresPrev').disabled = true;
   document.getElementById('inspectionFailuresNext').disabled = true;
-  document.getElementById('inspectionFailuresTitle').textContent = `巡检 #${taskId} · 查活失败详情`;
+  document.getElementById('inspectionFailuresTitle').textContent = `巡检 #${taskId} · 查活 / 套餐失败详情`;
   document.getElementById('inspectionFailuresContent').innerHTML = '<div class="inspection-empty"><strong>正在加载失败记录…</strong></div>';
   document.getElementById('inspectionFailuresPageLabel').textContent = '正在读取记录…';
   document.getElementById('inspectionFailuresDialog').showModal();
@@ -362,11 +390,11 @@ async function refreshInspectionFailures() {
     if (!data.details_available) {
       markup = '<div class="inspection-empty"><strong>该历史任务未保存失败明细</strong><p>旧任务仅保留汇总，无法还原当时的失败原因。新增巡检会保存失败详情。</p></div>';
     } else if (!data.items.length) {
-      markup = '<div class="inspection-empty"><strong>暂无查活失败或已废跳过记录</strong><p>任务执行期间，失败记录将在处理完成后显示。</p></div>';
+      markup = '<div class="inspection-empty"><strong>暂无查活失败、套餐失败或已废跳过记录</strong><p>任务执行期间，失败记录将在处理完成后显示。</p></div>';
     } else {
-      const statuses = {deactivated_skipped:'已废跳过', failed:'查活失败', deactivated:'账号已废', rejected:'未能入队', error:'执行异常'};
+      const statuses = {plan_check_failed:'套餐查询失败', deactivated_skipped:'已废跳过', failed:'查活失败', deactivated:'账号已废', rejected:'未能入队', error:'执行异常'};
       const rows = data.items.map(r => `<tr><td>#${esc(r.account_id)}</td><td class="inspection-email">${esc(r.email)}</td><td>${esc(statuses[r.status] || r.status)}</td><td>${inspectionTime(r.failed_at)}</td><td class="inspection-reason">${esc(r.error)}</td></tr>`).join('');
-      markup = `<p class="inspection-scroll-hint">左右滑动表格查看完整失败原因</p><div class="inspection-table-wrap" tabindex="0" role="region" aria-label="查活失败明细，可左右滚动"><table class="inspection-table inspection-failure-table"><thead><tr><th scope="col">账号 ID</th><th scope="col">账号邮箱</th><th scope="col">失败类型</th><th scope="col">记录时间</th><th scope="col">失败原因</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+      markup = `<p class="inspection-scroll-hint">左右滑动表格查看完整失败原因</p><div class="inspection-table-wrap" tabindex="0" role="region" aria-label="查活及套餐失败明细，可左右滚动"><table class="inspection-table inspection-failure-table"><thead><tr><th scope="col">账号 ID</th><th scope="col">账号邮箱</th><th scope="col">失败类型</th><th scope="col">记录时间</th><th scope="col">失败原因</th></tr></thead><tbody>${rows}</tbody></table></div>`;
     }
     renderInspectionContent(content, markup, `failures:${taskId}:${page}`);
     document.getElementById('inspectionFailuresPageLabel').textContent = `共 ${inspectionFailuresTotal} 条失败记录 · 第 ${page} / ${Math.max(1, Math.ceil(inspectionFailuresTotal / 20))} 页`;
