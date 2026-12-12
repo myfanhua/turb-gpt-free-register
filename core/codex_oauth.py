@@ -1137,12 +1137,45 @@ def _complete_mfa_if_required(session: BrowserSession, email: str, result: dict 
     if not factor_id:
         raise RuntimeError(f"[Codex] Auth 要求 MFA，但未拿到 factor_id：{result}")
     code = _account_totp_code(email)
+    recovery_account = None
+    if not code:
+        account = db.get_account_by_email(email) or {}
+        extra = account.get("extra_json") or {}
+        if isinstance(extra, str):
+            extra = json.loads(extra)
+        pending = extra.get("pending_totp_enrollment") if isinstance(extra, dict) else None
+        # 激活回包丢失不代表失败；匹配当前因子可确认开启，否则需验证候选密钥。
+        if (isinstance(pending, dict) and isinstance(pending.get("secret"), str)
+                and pending["secret"] and pending.get("session_id")
+                and (not pending.get("factor_id") or pending["factor_id"] == factor_id)):
+            recovery_account = account
+            code = pyotp.TOTP(pending["secret"]).now()
+            if pending.get("factor_id") == factor_id:
+                # 服务端已要求本次绑定的因子：已开启，不取决于后续登录是否成功。
+                db.checkpoint_registration_account(
+                    email=email, access_token=account.get("access_token") or "",
+                    totp_secret=pending["secret"],
+                    extra={"pending_totp_enrollment": None, "registration_stage": "totp_ready"},
+                )
+                recovery_account = None
+                logger.info("[Codex] MFA 因子与本次绑定一致，判定 2FA 已开启并保存密钥：%s", email)
     if not code:
         raise RuntimeError(f"[Codex] Auth 要求 MFA，但账号没有可用 totp_secret：{email}")
 
     logger.info("[Codex] Auth 要求 MFA，开始提交账号 TOTP：%s factor_id=%s", email, factor_id)
     _mfa_issue_challenge(session, factor_id)
-    return _mfa_verify(session, factor_id, code)
+    verified = _mfa_verify(session, factor_id, code)
+    if recovery_account is not None:
+        if (not verified or verified.get("error")
+                or _is_mfa_step(verified, _extract_continue_url(verified))):
+            raise RuntimeError("[Codex] 待确认 TOTP 未通过 MFA，保留恢复材料")
+        db.checkpoint_registration_account(
+            email=email, access_token=recovery_account.get("access_token") or "",
+            totp_secret=pending["secret"],
+            extra={"pending_totp_enrollment": None, "registration_stage": "totp_ready"},
+        )
+        logger.info("[Codex] 已通过 MFA 确认并保存待恢复的 TOTP 密钥：%s", email)
+    return verified
 
 
 def _follow_login_continue(session: BrowserSession, continue_url: str, state: str) -> str | None:

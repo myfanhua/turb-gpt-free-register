@@ -52,6 +52,78 @@ class RegistrationCheckpointTests(unittest.TestCase):
         self.assertEqual(row['totp_secret'], 'secret')
         self.assertEqual(json.loads(row['extra_json'])['email_service'], {'order': 'o'})
 
+    def test_codex_matches_enabled_factor_or_verifies_unknown_factor_before_saving(self):
+        secret = 'JBSWY3DPEHPK3PXP'
+        for factor_id in ('f', ''):
+            pending = {'secret': secret, 'session_id': 'e', 'factor_id': factor_id}
+            self.put(extra={'pending_totp_enrollment': pending, 'registration_password': 'saved'})
+            challenge = {'page': {'type': 'mfa_challenge'}, 'factor_id': 'f'}
+            next_step = {'continue_url': 'https://auth.openai.com/consent'}
+            def verify(*args):
+                self.assertEqual(codex._account_totp_secret('a@example.test'), secret if factor_id else '')
+                self.assertEqual(len(args[2]), 6)
+                return next_step
+            with patch.object(codex, '_mfa_issue_challenge'), \
+                 patch.object(codex, '_mfa_verify', side_effect=verify), \
+                 patch.object(export, '_enroll_totp', side_effect=AssertionError('must not reenroll')):
+                self.assertEqual(codex._complete_mfa_if_required(session(), 'a@example.test', challenge), next_step)
+            row = db.get_account_by_email('a@example.test')
+            self.assertEqual(row['totp_secret'], secret)
+            self.assertIsNone(json.loads(row['extra_json'])['pending_totp_enrollment'])
+            self.assertEqual(json.loads(row['extra_json'])['registration_password'], 'saved')
+            # 下个子用例重新模拟未确认账号。
+            self.put(totp_secret='')
+
+    def test_codex_recovery_rejection_preserves_pending_secret(self):
+        pending = {'secret': 'JBSWY3DPEHPK3PXP', 'session_id': 'e', 'factor_id': ''}
+        self.put(extra={'pending_totp_enrollment': pending})
+        for outcome in (TimeoutError('lost response'), {}, {'error': 'invalid_code'},
+                        {'page': {'type': 'mfa_challenge'}, 'factor_id': 'f'}):
+            with patch.object(codex, '_mfa_issue_challenge'), \
+                 patch.object(codex, '_mfa_verify', side_effect=[outcome]):
+                with self.assertRaises((TimeoutError, RuntimeError)):
+                    codex._complete_mfa_if_required(session(), 'a@example.test',
+                                                  {'page': {'type': 'mfa_challenge'}, 'factor_id': 'f'})
+            row = db.get_account_by_email('a@example.test')
+            self.assertFalse(row.get('totp_secret'))
+            self.assertEqual(json.loads(row['extra_json'])['pending_totp_enrollment'], pending)
+
+    def test_matching_mfa_factor_marks_enabled_even_if_login_fails(self):
+        pending = {'secret': 'JBSWY3DPEHPK3PXP', 'session_id': 'e', 'factor_id': 'f'}
+        for failure_phase in ('_mfa_issue_challenge', '_mfa_verify'):
+            with self.subTest(failure_phase=failure_phase):
+                self.put(totp_secret='', extra={'pending_totp_enrollment': pending})
+                def fail(*args):
+                    row = db.get_account_by_email('a@example.test')
+                    self.assertEqual(row['totp_secret'], pending['secret'])
+                    self.assertIsNone(json.loads(row['extra_json'])['pending_totp_enrollment'])
+                    raise TimeoutError('login response lost')
+                with patch.object(codex, '_mfa_issue_challenge'), \
+                     patch.object(codex, '_mfa_verify'), \
+                     patch.object(codex, failure_phase, side_effect=fail):
+                    with self.assertRaises(TimeoutError):
+                        codex._complete_mfa_if_required(session(), 'a@example.test',
+                                                      {'page': {'type': 'mfa_challenge'}, 'factor_id': 'f'})
+                row = db.get_account_by_email('a@example.test')
+                self.assertEqual(row['totp_secret'], pending['secret'])
+                self.assertEqual(json.loads(row['extra_json'])['registration_stage'], 'totp_ready')
+
+    def test_codex_recovery_never_uses_a_different_pending_factor(self):
+        self.put(extra={'pending_totp_enrollment': {
+            'secret': 'JBSWY3DPEHPK3PXP', 'session_id': 'e', 'factor_id': 'other'}})
+        with patch.object(codex, '_mfa_issue_challenge') as issue:
+            with self.assertRaisesRegex(RuntimeError, '没有可用 totp_secret'):
+                codex._complete_mfa_if_required(session(), 'a@example.test',
+                                              {'page': {'type': 'mfa_challenge'}, 'factor_id': 'f'})
+        issue.assert_not_called()
+
+    def test_codex_without_mfa_never_promotes_pending_secret(self):
+        self.put(extra={'pending_totp_enrollment': {
+            'secret': 'JBSWY3DPEHPK3PXP', 'session_id': 'e', 'factor_id': 'f'}})
+        result = {'continue_url': 'https://auth.openai.com/consent'}
+        self.assertEqual(codex._complete_mfa_if_required(session(), 'a@example.test', result), result)
+        self.assertEqual(codex._account_totp_secret('a@example.test'), '')
+
     def test_final_save_preserves_checkpoint_metadata(self):
         self.put(extra={'registration_password': 'password', 'email_service': {'order': 'o'}, 'historical': True})
         db.insert_account(email='a@example.test', access_token='final', extra={'registration_stage': 'complete', 'pending_totp_enrollment': None})

@@ -94,6 +94,25 @@ class RegistrationInlineTwofaTests(unittest.TestCase):
         self.assertEqual(s.post.call_count, 2)
         self.assertEqual(s._pending_totp_enrollment['secret'], SECRET)
 
+    def test_activation_timeout_clears_circuit_before_readonly_confirmation(self):
+        s = self.make_session()
+        s.blocked_until = 9999999999.0
+        s.blocked_reason = 'activation timed out'
+        s.reset_circuit_breaker.side_effect = lambda: setattr(s, 'blocked_until', 0.0)
+        reads = iter([{'mfa_enabled': False},
+                      {'mfa_enabled': True, 'factors': {'totp': {'id': 'factor-1'}}}])
+        def read(*args):
+            info = next(reads)
+            if info['mfa_enabled']:
+                self.assertEqual(s.blocked_until, 0.0)
+            return info
+        s.post.side_effect = [Response(data={'secret': SECRET, 'session_id': 'enroll-1', 'factor': {'id': 'factor-1'}}),
+                              TimeoutError('activation timed out')]
+        with patch.object(export, '_read_totp_info', side_effect=read):
+            self.assertEqual(export._try_inline_totp(s, 'token'), SECRET)
+        s.reset_circuit_breaker.assert_called_once()
+        self.assertEqual(s.post.call_count, 2)
+
     def test_activation_failure_without_factor_id_never_reenrolls(self):
         s = self.make_session()
         s.post.side_effect = [Response(data={'secret': SECRET, 'session_id': 'enroll-1'}), Response(data={'success': False})]

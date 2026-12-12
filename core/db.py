@@ -752,10 +752,9 @@ def _account_line(row: dict) -> str:
     base = row.get("original_email_line") or row.get("email") or ""
     email_password = str(row.get("password") or "").strip()
     base = _ensure_password_in_material_line(base, email_password)
-    token = row.get("access_token") or ""
     gpt_password = _extract_registration_password(row) or "未设置"
     totp = row.get("totp_secret") or ""
-    parts = [base, token, gpt_password]
+    parts = [base, gpt_password]
     if totp:
         parts.append(totp)
     return "----".join(parts)
@@ -875,7 +874,7 @@ def _select_account(conn, acc_id: int | None = None, email: str | None = None) -
     target_email = (email or "").lower()
     if acc_id is not None and not target_email:
         record = conn.execute("SELECT payload FROM accounts WHERE id=?", (int(acc_id),)).fetchone()
-    elif target_email:
+    elif email is not None:
         record = conn.execute(
             "SELECT payload FROM accounts WHERE id=? OR account_email_lower(email)=? ORDER BY id LIMIT 1",
             (int(acc_id) if acc_id is not None else None, target_email),
@@ -1325,9 +1324,7 @@ def update_account_codex_status(email: str, codex_status: str, codex_error: str 
     单独更新某账号的 codex_status / codex_error（手动补跑 Codex 时用）。
     返回是否找到该账号。
     """
-    with _LOCK:
-        accounts = _load_accounts()
-        row = _find_by_email(accounts, email)
+    with _LOCK, _account_for_update(email=email or "") as row:
         if row is None:
             return False
         row["codex_status"] = codex_status
@@ -1339,7 +1336,6 @@ def update_account_codex_status(email: str, codex_status: str, codex_error: str 
             row["live_check_error"] = codex_error or "Codex 授权判定账号已废号"
             row["live_checked_at"] = _now()
         row["updated_at"] = _now()
-        _save_accounts(accounts)
         return True
 
 

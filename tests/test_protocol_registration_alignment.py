@@ -660,6 +660,21 @@ class RegistrationChainTests(unittest.TestCase):
         self.assertIsNone(saved['totp_secret'])
         self.assertEqual(saved['extra']['pending_totp_enrollment'], pending)
 
+    def test_codex_recovered_totp_is_not_overwritten_by_final_registration_save(self):
+        s = self.patches['BrowserSession'].return_value
+        pending = {'secret': 'JBSWY3DPEHPK3PXP', 'session_id': 'e', 'factor_id': 'f'}
+        def setup(*args, **kwargs):
+            s._pending_totp_enrollment = pending
+            raise TimeoutError('activation response lost')
+        with patch.object(main._twofa_cfg, 'ENABLE_2FA', True), \
+             patch.object(main, 'setup_2fa', side_effect=setup), \
+             patch('core.db.get_account_by_email', return_value={'totp_secret': pending['secret']}):
+            self.assertTrue(self.run_registration()['success'])
+        saved = self.patches['save_account_data'].call_args.kwargs
+        self.assertEqual(saved['totp_secret'], pending['secret'])
+        self.assertIsNone(saved['extra']['pending_totp_enrollment'])
+        self.assertIsNone(s._pending_totp_enrollment)
+
     def test_refreshed_identity_mismatch_does_not_save_account(self):
         p = self.patches
         p['BrowserSession'].return_value._latest_authenticated_session = {

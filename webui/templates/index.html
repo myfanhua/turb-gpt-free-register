@@ -5189,7 +5189,22 @@ async function resumeSelectedRegistration() {
   }
 }
 
+let codexBulkSubmitting = false;
+let codexBulkPollTimer = null;
+let codexBulkPollDeadline = null;
+function startCodexBulkPolling() {
+  clearInterval(codexBulkPollTimer);
+  clearTimeout(codexBulkPollDeadline);
+  codexBulkPollTimer = setInterval(loadAccounts, 15000);
+  codexBulkPollDeadline = setTimeout(() => {
+    clearInterval(codexBulkPollTimer);
+    codexBulkPollTimer = null;
+    codexBulkPollDeadline = null;
+  }, 10 * 60 * 1000);
+}
+
 async function retrySelectedCodex() {
+  if (codexBulkSubmitting) return;
   const ids = Array.from(ACCOUNT_SELECTED);
   if (ids.length === 0) { showToast('请先选择账号'); return; }
   const workers = getCodexBulkWorkers();
@@ -5209,6 +5224,7 @@ async function retrySelectedCodex() {
   if (!confirm(msg)) return;
   const btn = $('#btnRetrySelectedCodexV2');
   if (!btn) return;
+  codexBulkSubmitting = true;
   btn.disabled = true;
   try {
     const r = await api('/api/codex/retry-bulk', {
@@ -5221,10 +5237,11 @@ async function retrySelectedCodex() {
     loadAccounts();
     const first = (r.started || [])[0];
     if (first && first.email) openRetryLog(first.email);
-    const poll = setInterval(loadAccounts, 15000);
-    setTimeout(() => clearInterval(poll), 10 * 60 * 1000);
+    startCodexBulkPolling();
   } catch(err) {
     showToast('批量补跑失败: ' + err.message);
+  } finally {
+    codexBulkSubmitting = false;
     updateAccountSelectionUi();
   }
 }

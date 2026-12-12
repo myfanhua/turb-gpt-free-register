@@ -4,6 +4,7 @@ import ctypes
 import logging
 import threading
 import time
+import uuid
 from pathlib import Path
 
 from core import db
@@ -16,6 +17,8 @@ _RETRYING_LOCK = threading.Lock()
 _STOP_REQUESTED: set[str] = set()
 _RUNNING_THREADS: dict[str, int] = {}
 _RESERVED_AT: dict[str, float] = {}
+_RESERVATIONS: dict[str, str] = {}
+_CONFIG_RELOAD_LOCK = threading.Lock()
 
 
 class CodexRetryStopped(Exception):
@@ -36,6 +39,8 @@ def _clear_state_locked(key: str) -> None:
     _RETRYING.discard(key)
     _RUNNING_THREADS.pop(key, None)
     _RESERVED_AT.pop(key, None)
+    _RESERVATIONS.pop(key, None)
+    _STOP_REQUESTED.discard(key)
 
 
 def log_path(email: str) -> Path:
@@ -43,45 +48,76 @@ def log_path(email: str) -> Path:
     return _LOG_DIR / f"codex-retry-{safe}.log"
 
 
-def reserve(email: str) -> bool:
-    """进程内防止同一账号被重复补跑。"""
+def reserve(email: str) -> str | None:
+    """原子领取任务标识；排队本身有效，不能用旧数据库状态或等待时长判失效。"""
     key = (email or "").strip().lower()
     if not key:
-        return False
+        return None
     with _RETRYING_LOCK:
         if key in _RETRYING:
-            thread_id = _RUNNING_THREADS.get(key)
-            alive = _thread_alive(thread_id)
-            age = time.time() - float(_RESERVED_AT.get(key) or 0)
-            stop_req = key in _STOP_REQUESTED
-            try:
-                acc = db.get_account_by_email(email)
-                status = str((acc or {}).get("codex_status") or "").lower()
-            except Exception:
-                status = ""
-            # 修复“实际已停止/线程已结束，但进程内占位未释放”导致无法再次补跑。
-            # 用户点停止后，部分浏览器/短信等待步骤可能不会立刻退出，UI 已是 stopped 但进程占位仍在。
-            # 这种场景允许清理占位后重新补跑；旧线程仍保留 stop_requested，会在检查点退出。
-            terminal_status = status in {"stopped", "failed", "success", "deactivated", "skipped", "cancelled"}
-            if ((not alive) and (status != "retrying" or age > 15 * 60)) or (terminal_status and (stop_req or age > 30)):
-                logger.warning(
-                    "[Codex 补跑] 清理脏占位：email=%s status=%s thread_id=%s alive=%s stop_requested=%s age=%.1fs",
-                    email, status or "-", thread_id or "-", alive, stop_req, age,
-                )
-                _clear_state_locked(key)
-            else:
-                return False
+            return None
+        token = uuid.uuid4().hex
         _STOP_REQUESTED.discard(key)
-        _RUNNING_THREADS.pop(key, None)
         _RETRYING.add(key)
+        _RESERVATIONS[key] = token
         _RESERVED_AT[key] = time.time()
+        return token
+
+
+def release(email: str, reservation: str | None = None) -> bool:
+    key = (email or "").strip().lower()
+    with _RETRYING_LOCK:
+        if reservation is not None and _RESERVATIONS.get(key) != reservation:
+            return False
+        owner = _RUNNING_THREADS.get(key)
+        if owner and owner != threading.get_ident() and _thread_alive(owner):
+            return False
+        _clear_state_locked(key)
         return True
 
 
-def release(email: str) -> None:
-    key = (email or "").strip().lower()
+def reset_status(email: str, status: str, error=None) -> bool | None:
+    """重置与撤销占位同锁完成；None 表示原线程仍未退出。"""
+    key = email.strip().lower()
     with _RETRYING_LOCK:
+        if _thread_alive(_RUNNING_THREADS.get(key)):
+            return None
+        if not db.update_account_codex_status(email, status, error):
+            return False
         _clear_state_locked(key)
+        return True
+
+
+def fail_submission(email: str, reservation: str, error: str) -> None:
+    """只清理本次尚未运行的任务，不能覆盖停止后新提交的任务。"""
+    key = email.strip().lower()
+    with _RETRYING_LOCK:
+        if _RESERVATIONS.get(key) != reservation or key in _RUNNING_THREADS:
+            return
+        try:
+            db.update_account_codex_status(email, "failed", error[:500])
+        finally:
+            _clear_state_locked(key)
+
+
+def reload_settings() -> None:
+    # 一个批次只加载一次；串行重载避免多个补跑线程同时重载相同模块。
+    with _CONFIG_RELOAD_LOCK:
+        try:
+            import config as config_pkg
+            config_pkg.reload_all()
+        except Exception as exc:
+            logger.warning("[Codex 补跑] 配置热加载失败，继续使用内存配置：%s: %s", type(exc).__name__, exc)
+
+
+def _write_status(email: str, reservation: str, status: str, error=None) -> bool:
+    key = email.strip().lower()
+    with _RETRYING_LOCK:
+        if _RESERVATIONS.get(key) != reservation:
+            return False
+        if key in _STOP_REQUESTED and status != "stopped":
+            return False
+        return db.update_account_codex_status(email, status, error)
 
 
 def is_retrying(email: str) -> bool:
@@ -121,36 +157,14 @@ def request_stop(email: str) -> dict:
     if not key:
         return {"ok": False, "error": "email 为空", "status": 400}
     with _RETRYING_LOCK:
-        retrying = key in _RETRYING
         thread_id = _RUNNING_THREADS.get(key)
         _STOP_REQUESTED.add(key)
-    if not retrying:
-        db.update_account_codex_status(email, "stopped", "用户手动停止（未发现运行中的补跑）")
-        return {"ok": True, "message": "未发现运行中的补跑，已标记为已停止", "state": "stopped", "running": False}
-
-    injected = bool(thread_id and _async_raise(int(thread_id), CodexRetryStopped))
-    db.update_account_codex_status(email, "stopped", "用户手动停止 Codex 补跑")
-    # 如果没有可注入的存活线程，立即释放进程内占位，避免 UI 显示已停止但再次补跑仍 409。
-    with _RETRYING_LOCK:
+        # 运行中的占位保留到 finally；排队中的任务立即使旧标识失效。
+        injected = bool(thread_id and _thread_alive(thread_id)
+                        and _async_raise(int(thread_id), CodexRetryStopped))
+        db.update_account_codex_status(email, "stopped", "用户手动停止 Codex 补跑")
         if not _thread_alive(thread_id):
             _clear_state_locked(key)
-    if injected:
-        # 异常注入通常会很快让线程进入 finally/release；若浏览器/CDP/短信等待阻塞导致线程
-        # 短时间内仍未退出，延迟清理占位，避免 UI 已显示“已停止”但再次补跑仍 409。
-        def _delayed_release() -> None:
-            time.sleep(5)
-            with _RETRYING_LOCK:
-                if key in _RETRYING and key in _STOP_REQUESTED:
-                    try:
-                        acc = db.get_account_by_email(email)
-                        status = str((acc or {}).get("codex_status") or "").lower()
-                    except Exception:
-                        status = ""
-                    if status == "stopped":
-                        logger.warning("[Codex 补跑] 停止后延迟释放占位：email=%s thread_id=%s", email, thread_id or "-")
-                        _clear_state_locked(key)
-
-        threading.Thread(target=_delayed_release, name=f"codex-stop-release-{key}", daemon=True).start()
     try:
         p = log_path(email)
         p.parent.mkdir(parents=True, exist_ok=True)
@@ -159,7 +173,7 @@ def request_stop(email: str) -> dict:
             f.write(f"{_dt.now().strftime('%H:%M:%S')} [WARNING] [Codex 补跑] 用户手动停止，已发送停止信号 injected={injected}\n")
     except Exception:
         logger.exception("写入 Codex 停止日志失败")
-    return {"ok": True, "message": "已发送停止信号", "state": "stopped", "running": True, "injected": injected}
+    return {"ok": True, "message": "已发送停止信号", "state": "stopped", "running": bool(thread_id), "injected": injected}
 
 
 def run_worker(
@@ -168,14 +182,22 @@ def run_worker(
     batch_label: str | None = None,
     clear_log: bool = True,
     target_log_path: str | Path | None = None,
+    reservation: str | None = None,
+    reload_config: bool = True,
 ) -> dict:
-    """执行一次 Codex 补跑。调用前必须先 reserve，结束时会自动 release。"""
+    """执行本次 reservation 对应的补跑；旧 Future 不得接管或释放新任务。"""
+    from core.registration_service import StopRequested
+
     fh: logging.FileHandler | None = None
     root_logger = logging.getLogger()
     result: dict = {"status": "failed", "ok": False, "message": "Codex 补跑未返回结果"}
     key = (email or "").strip().lower()
+    started = False
     try:
         with _RETRYING_LOCK:
+            if not reservation or _RESERVATIONS.get(key) != reservation or key in _RUNNING_THREADS:
+                return {"status": "stopped", "ok": False, "message": "任务已取消或已由其他实例执行"}
+            started = True
             _RUNNING_THREADS[key] = threading.get_ident()
             _RESERVED_AT[key] = time.time()
         check_stop_requested(email)
@@ -197,19 +219,8 @@ def run_worker(
         fh.addFilter(lambda record: record.threadName == thread_name)
         root_logger.addHandler(fh)
 
-        try:
-            import config as config_pkg
-            config_pkg.reload_all()
-            from config import codex as codex_cfg
-            from config import roxybrowser as roxy_cfg
-            logger.info(
-                "[Codex 补跑] 已热加载配置：CODEX_OAUTH_DRIVER=%s ROXY_OPEN_HEADLESS=%s ROXY_KEEP_BROWSER_OPEN=%s",
-                getattr(codex_cfg, "CODEX_OAUTH_DRIVER", ""),
-                getattr(roxy_cfg, "ROXY_OPEN_HEADLESS", ""),
-                getattr(roxy_cfg, "ROXY_KEEP_BROWSER_OPEN", ""),
-            )
-        except Exception as exc:
-            logger.warning("[Codex 补跑] 配置热加载失败，将继续使用当前内存配置：%s: %s", type(exc).__name__, exc)
+        if reload_config:
+            reload_settings()
 
         if batch_label:
             logger.info("[Codex 补跑] 批量任务：%s", batch_label)
@@ -224,39 +235,43 @@ def run_worker(
         )
         result_status = result.get("status", "failed")
         if result.get("ok"):
-            db.update_account_codex_status(email, "success", None)
+            if not _write_status(email, reservation, "success", None):
+                raise CodexRetryStopped("任务已停止或已取消")
             logger.info("[Codex 补跑] %s 成功", email)
         elif result_status == "deactivated":
-            db.update_account_codex_status(email, "deactivated", result.get("message"))
+            if not _write_status(email, reservation, "deactivated", result.get("message")):
+                raise CodexRetryStopped("任务已停止或已取消")
             logger.warning("[Codex 补跑] %s 账号已废: %s", email, result.get("message"))
         else:
-            db.update_account_codex_status(email, result_status, result.get("message"))
+            if not _write_status(email, reservation, result_status, result.get("message")):
+                raise CodexRetryStopped("任务已停止或已取消")
             logger.warning("[Codex 补跑] %s 失败: %s", email, result.get("message"))
         return result
     except CodexRetryStopped as exc:
         result = {"status": "stopped", "ok": False, "message": str(exc) or "用户手动停止 Codex 补跑"}
-        db.update_account_codex_status(email, "stopped", result["message"])
+        _write_status(email, reservation, "stopped", result["message"])
         logger.warning("[Codex 补跑] %s 已停止: %s", email, result["message"])
         return result
+    except StopRequested:
+        _write_status(email, reservation, "stopped", "用户手动停止")
+        raise
     except Exception as exc:
         if is_stop_requested(email):
             result = {"status": "stopped", "ok": False, "message": "用户手动停止 Codex 补跑"}
-            db.update_account_codex_status(email, "stopped", result["message"])
+            _write_status(email, reservation, "stopped", result["message"])
             logger.warning("[Codex 补跑] %s 已停止", email)
             return result
         result = {"status": "failed", "ok": False, "message": f"{type(exc).__name__}: {exc}"}
-        db.update_account_codex_status(email, "failed", result["message"])
+        _write_status(email, reservation, "failed", result["message"])
         logger.exception("[Codex 补跑] %s 异常", email)
         logger.error("[Codex 补跑] 已结束：异常失败")
         return result
     finally:
-        try:
-            logger.info("[Codex 补跑] 结束：%s", email)
-            if fh is not None:
-                root_logger.removeHandler(fh)
-                fh.close()
-        finally:
-            release(email)
-            with _RETRYING_LOCK:
-                if key:
-                    _STOP_REQUESTED.discard(key)
+        if started:
+            try:
+                logger.info("[Codex 补跑] 结束：%s", email)
+                if fh is not None:
+                    root_logger.removeHandler(fh)
+                    fh.close()
+            finally:
+                release(email, reservation)

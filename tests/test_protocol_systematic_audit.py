@@ -226,7 +226,7 @@ class JobFinalizationTests(unittest.TestCase):
              patch.object(svc.codex_retry_service, 'release') as release:
             svc._run_codex_retry_job(job['id'], job['log_file'], 'a@example.test', 1)
         self.assertEqual(db.get_job(job['id'])['status'], 'stopped')
-        release.assert_called_once_with('a@example.test')
+        release.assert_called_once_with('a@example.test', None)
         self.assertNotIn(job['id'], svc._ACTIVE_JOBS)
 
     def test_poll_sleep_observes_database_stop_without_local_event(self):

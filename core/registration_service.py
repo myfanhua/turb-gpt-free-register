@@ -415,13 +415,13 @@ def _run_one_job(job_id: int, log_file: str) -> None:
         _deactivate_job(job_id)
 
 
-def _run_codex_retry_job(job_id: int, log_file: str, email: str, account_id: int) -> None:
+def _run_codex_retry_job(job_id: int, log_file: str, email: str, account_id: int, reservation: str | None = None) -> None:
     """把 Codex 补跑作为标准任务执行，并复用任务状态、日志和停止入口。"""
     if not _activate_job(job_id):
         # 重复 Future 不得释放仍由运行实例持有的邮箱 reservation。
         current = db.get_job(job_id)
         if not current or current.get("status") not in ("running", "stopping"):
-            codex_retry_service.release(email)
+            codex_retry_service.release(email, reservation)
         return
 
     try:
@@ -429,6 +429,7 @@ def _run_codex_retry_job(job_id: int, log_file: str, email: str, account_id: int
             email,
             clear_log=False,
             target_log_path=log_file,
+            reservation=reservation,
         )
         now_iso = datetime.now().isoformat(timespec="seconds")
         if is_stop_requested(job_id) or result.get("status") == "stopped":
@@ -453,7 +454,7 @@ def _run_codex_retry_job(job_id: int, log_file: str, email: str, account_id: int
     except StopRequested:
         _finish_active_job(job_id, status="stopped",
                            completed_at=datetime.now().isoformat(timespec="seconds"))
-        codex_retry_service.release(email)
+        codex_retry_service.release(email, reservation)
     except Exception as exc:
         _finish_active_job(
             job_id,
@@ -461,7 +462,7 @@ def _run_codex_retry_job(job_id: int, log_file: str, email: str, account_id: int
             error=f"{type(exc).__name__}: {exc}"[:500],
             completed_at=datetime.now().isoformat(timespec="seconds"),
         )
-        codex_retry_service.release(email)
+        codex_retry_service.release(email, reservation)
         logger.exception("[Job %s] Codex 补跑异常", job_id)
     finally:
         _deactivate_job(job_id)
@@ -661,13 +662,13 @@ def retry_job(job_id: int, workers: int | None = None) -> dict:
         return submit_registration_resume(int(account["id"]), workers=workers, source_job_id=job_id)
     email = str((account or {}).get("email") or source.get("email") or "").strip()
     account_id = int(account["id"]) if account and account.get("id") is not None else None
-    reserved_codex = False
+    reserved_codex = None
     if action == "codex":
         if not email or account_id is None:
             return {"ok": False, "error": "已注册账号信息不完整，无法补跑 Codex", "status": 409}
-        if not codex_retry_service.reserve(email):
+        reserved_codex = codex_retry_service.reserve(email)
+        if not reserved_codex:
             return {"ok": False, "error": "该账号正在补跑 Codex，请稍候", "status": 409}
-        reserved_codex = True
 
     try:
         job, created = db.create_retry_job(
@@ -679,16 +680,22 @@ def retry_job(job_id: int, workers: int | None = None) -> dict:
         )
     except LookupError as exc:
         if reserved_codex:
-            codex_retry_service.release(email)
+            codex_retry_service.release(email, reserved_codex)
         return {"ok": False, "error": str(exc), "status": 404}
     except ValueError as exc:
         if reserved_codex:
-            codex_retry_service.release(email)
+            codex_retry_service.release(email, reserved_codex)
         return {"ok": False, "error": str(exc), "status": 409}
+
+    except Exception as exc:
+        if reserved_codex:
+            codex_retry_service.release(email, reserved_codex)
+        logger.exception("[Service] 创建重试任务失败")
+        return {"ok": False, "error": "创建重试任务失败，请重试", "status": 500}
 
     if not created:
         if reserved_codex:
-            codex_retry_service.release(email)
+            codex_retry_service.release(email, reserved_codex)
         return {
             "ok": True,
             "created": False,
@@ -701,17 +708,20 @@ def retry_job(job_id: int, workers: int | None = None) -> dict:
 
     try:
         if action == "codex":
-            db.update_account_codex_status(email, "retrying", None)
+            if not codex_retry_service._write_status(email, reserved_codex, "retrying"):
+                raise RuntimeError("任务已取消或账号已删除")
         with _executor_lock:
             executor = get_executor(max_workers=workers)
             if action == "codex":
-                executor.submit(_run_codex_retry_job, job["id"], job["log_file"], email, int(account_id))
+                executor.submit(_run_codex_retry_job, job["id"], job["log_file"], email, int(account_id), reserved_codex)
             else:
                 executor.submit(_run_one_job, job["id"], job["log_file"])
     except Exception as exc:
         if reserved_codex:
-            codex_retry_service.release(email)
-            db.update_account_codex_status(email, "failed", f"队列提交失败：{type(exc).__name__}: {exc}"[:500])
+            try:
+                codex_retry_service.fail_submission(email, reserved_codex, f"队列提交失败：{type(exc).__name__}: {exc}")
+            except Exception:
+                logger.exception("[Service] 补跑提交失败状态写回失败")
         db.update_job(
             int(job["id"]),
             status="failed", expected_statuses=("pending",),

@@ -716,6 +716,7 @@ def _try_inline_totp(session: BrowserSession, access_token: str) -> str | None:
         factor_id = getattr(session, "_totp_enrollment_factor_id", "")
         if not isinstance(factor_id, str) or not factor_id:
             raise
+        _clear_twofa_session_circuit(session, source="TOTP 激活结果只读确认")
         try:
             info = _read_totp_info(session, access_token)
         except StopRequested:

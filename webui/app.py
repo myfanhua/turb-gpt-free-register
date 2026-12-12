@@ -2263,16 +2263,13 @@ def create_app(auth_code: str | None = None) -> Flask:
                 skipped.append({"filename": fname, "reason": f"{type(exc).__name__}: {exc}"})
         return jsonify({"ok": True, "deleted": deleted, "deleted_count": len(deleted), "skipped": skipped})
 
-    def _reserve_codex_retry(email: str) -> bool:
-        """进程内防重复占位；成功返回 True。"""
+    def _reserve_codex_retry(email: str) -> str | None:
+        """进程内防重复占位；成功返回本次任务标识。"""
         return codex_retry_service.reserve(email)
 
-    def _release_codex_retry(email: str) -> None:
-        codex_retry_service.release(email)
-
-    def _run_codex_retry_worker(email: str, *, batch_label: str | None = None, clear_log: bool = True) -> None:
+    def _run_codex_retry_worker(email: str, *, reservation: str, batch_label: str | None = None, clear_log: bool = True, reload_config: bool = True) -> None:
         """执行一个账号的 Codex 补跑。调用前必须已经 reserve。"""
-        codex_retry_service.run_worker(email, batch_label=batch_label, clear_log=clear_log)
+        codex_retry_service.run_worker(email, reservation=reservation, batch_label=batch_label, clear_log=clear_log, reload_config=reload_config)
 
 
     @app.post("/api/codex/stop")
@@ -2353,11 +2350,11 @@ def create_app(auth_code: str | None = None) -> Flask:
 
         new_status = "" if raw_status == "empty" else raw_status
         err = None if raw_status == "empty" else "用户手动重置补跑中状态"
-        ok = db.update_account_codex_status(email, new_status, err)
+        ok = codex_retry_service.reset_status(email, new_status, err)
+        if ok is None:
+            return jsonify({"ok": False, "error": "补跑线程尚未退出，请先停止并等待结束"}), 409
         if not ok:
             return jsonify({"ok": False, "error": f"账号不存在: {email}"}), 404
-
-        _release_codex_retry(email)
 
         try:
             log_path = codex_retry_service.log_path(email)
@@ -2400,16 +2397,23 @@ def create_app(auth_code: str | None = None) -> Flask:
             return jsonify({"ok": False, "error": "账号注册未完成，请先点击继续注册"}), 409
         if (acc.get("live_check_status") or "") == "deactivated":
             return jsonify({"ok": False, "error": "账号已废号，不能补跑 Codex"}), 409
-        if not _reserve_codex_retry(email):
+        reservation = _reserve_codex_retry(email)
+        if not reservation:
             return jsonify({"ok": False, "error": "该账号正在补跑中，请稍候"}), 409
-
-        db.update_account_codex_status(email, "retrying", None)
-        threading.Thread(
-            target=_run_codex_retry_worker,
-            kwargs={"email": email, "clear_log": True},
-            name=f"codex-retry-{email}",
-            daemon=True,
-        ).start()
+        try:
+            if not codex_retry_service._write_status(email, reservation, "retrying"):
+                raise RuntimeError("任务已取消或账号已删除")
+            threading.Thread(
+                target=_run_codex_retry_worker,
+                kwargs={"email": email, "reservation": reservation, "clear_log": True},
+                name=f"codex-retry-{email}", daemon=True,
+            ).start()
+        except Exception as exc:
+            try:
+                codex_retry_service.fail_submission(email, reservation, f"提交失败：{type(exc).__name__}: {exc}")
+            except Exception:
+                logger.exception("[Codex 补跑] 提交失败状态写回失败")
+            return jsonify({"ok": False, "error": "补跑提交失败，请重试"}), 500
         return jsonify({"ok": True, "message": "已在后台开始补跑，~1-2 分钟后刷新查看"})
 
     @app.post("/api/codex/retry-bulk")
@@ -2456,42 +2460,62 @@ def create_app(auth_code: str | None = None) -> Flask:
             if (acc.get("live_check_status") or "") == "deactivated":
                 skipped.append({"id": acc_id, "email": email, "reason": "账号已废号"})
                 continue
-            if not _reserve_codex_retry(email):
-                skipped.append({"id": acc_id, "email": email, "reason": "正在补跑中"})
-                continue
             selected.append({"id": acc_id, "email": email})
 
         if not selected:
             return jsonify({"ok": False, "error": "没有可补跑的账号", "skipped": skipped}), 409
 
-        batch_id = _dt.now().strftime("%Y%m%d-%H%M%S")
-        for item in selected:
-            email = item["email"]
-            db.update_account_codex_status(email, "retrying", None)
-            log_path = codex_retry_service.log_path(email)
-            log_path.parent.mkdir(parents=True, exist_ok=True)
-            log_path.write_text(
-                f"{_dt.now().strftime('%H:%M:%S')} [INFO] [Codex 批量补跑] 已加入批量任务 batch={batch_id} workers={workers}，等待线程执行\n",
-                encoding="utf-8",
-            )
+        batch_id = uuid.uuid4().hex[:12]
+
+        def _cleanup(items, error):
+            for item in items:
+                try:
+                    codex_retry_service.fail_submission(item["email"], item["reservation"], error)
+                except Exception:
+                    logger.exception("[Codex 批量补跑] 清理提交失败任务失败 email=%s", item["email"])
 
         def _bulk_runner(items: list[dict], max_workers: int, batch: str):
-            logger.info(f"[Codex 批量补跑] 启动 batch={batch} count={len(items)} workers={max_workers}")
-            with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=f"codex-bulk-{batch}") as ex:
-                futures = [ex.submit(_run_codex_retry_worker, it["email"], batch_label=f"{batch} #{idx}/{len(items)}", clear_log=False) for idx, it in enumerate(items, 1)]
-                for fut in as_completed(futures):
-                    try:
-                        fut.result()
-                    except Exception:
-                        logger.exception(f"[Codex 批量补跑] 子任务异常 batch={batch}")
-            logger.info(f"[Codex 批量补跑] 完成 batch={batch}")
+            try:
+                codex_retry_service.reload_settings()
+                with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix=f"codex-bulk-{batch}") as ex:
+                    futures = [ex.submit(_run_codex_retry_worker, it["email"], reservation=it["reservation"],
+                                         batch_label=f"{batch} #{idx}/{len(items)}", clear_log=False, reload_config=False)
+                               for idx, it in enumerate(items, 1)]
+                    for fut in as_completed(futures):
+                        try:
+                            fut.result()
+                        except Exception:
+                            logger.exception("[Codex 批量补跑] 子任务异常 batch=%s", batch)
+            except Exception:
+                logger.exception("[Codex 批量补跑] 调度异常 batch=%s", batch)
+            finally:
+                _cleanup(items, "批量调度未完成，请重试")
 
-        threading.Thread(
-            target=_bulk_runner,
-            args=(selected, workers, batch_id),
-            name=f"codex-bulk-dispatch-{batch_id}",
-            daemon=True,
-        ).start()
+        reserved = []
+        try:
+            for item in selected:
+                email = item["email"]
+                reservation = _reserve_codex_retry(email)
+                if not reservation:
+                    skipped.append({**item, "reason": "正在补跑中"})
+                    continue
+                reserved.append({**item, "reservation": reservation})
+                if not codex_retry_service._write_status(email, reservation, "retrying"):
+                    raise RuntimeError("任务已取消或账号已删除")
+                log_path = codex_retry_service.log_path(email)
+                log_path.parent.mkdir(parents=True, exist_ok=True)
+                log_path.write_text(
+                    f"{_dt.now().strftime('%H:%M:%S')} [INFO] [Codex 批量补跑] 已加入批量任务 batch={batch_id} workers={workers}，等待线程执行\n",
+                    encoding="utf-8",
+                )
+            if not reserved:
+                return jsonify({"ok": False, "error": "没有可补跑的账号", "skipped": skipped}), 409
+            threading.Thread(target=_bulk_runner, args=(reserved, workers, batch_id),
+                             name=f"codex-bulk-dispatch-{batch_id}", daemon=True).start()
+        except Exception as exc:
+            _cleanup(reserved, f"提交失败：{type(exc).__name__}: {exc}")
+            return jsonify({"ok": False, "error": "批量补跑提交失败，请重试", "skipped": skipped}), 500
+        selected = [{"id": item["id"], "email": item["email"]} for item in reserved]
         return jsonify({
             "ok": True,
             "message": f"已开始批量补跑 {len(selected)} 个账号，并发 {workers}",

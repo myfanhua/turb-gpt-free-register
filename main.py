@@ -619,7 +619,7 @@ def run_registration(
             except Exception as exc:
                 logger.error(f"2FA 设置失败: {exc}")
                 logger.debug("2FA 错误详情:", exc_info=True)
-                logger.warning("将继续保存账号信息（不含 TOTP secret），可后续手动设置")
+                logger.warning("将保留已落库的待确认 TOTP 材料；后续按原 enrollment 恢复，不重新绑定")
         else:
             logger.debug("已跳过 2FA 设置 (config.ENABLE_2FA=False)")
 
@@ -669,6 +669,16 @@ def run_registration(
             logger.warning(
                 f"[Codex] 失败：{email}，原因={codex_result.get('message')}"
             )
+
+        # 独立 Codex 会话可能已用待确认密钥通过 MFA；不要用注册会话的旧状态覆盖。
+        if not totp_secret and isinstance(pending, dict) and pending:
+            from core import db
+            recovered = db.get_account_by_email(email) or {}
+            recovered_secret = recovered.get("totp_secret")
+            if isinstance(recovered_secret, str) and recovered_secret:
+                totp_secret = recovered_secret
+                session._registration_totp_secret = recovered_secret
+                session._pending_totp_enrollment = None
 
         # ==================== 阶段8: 持久化账号 ====================
         check_stop_requested()
