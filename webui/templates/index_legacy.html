@@ -55,11 +55,12 @@
       width: calc(100% - var(--page-gutter) * 2); max-width: var(--page-max-width); margin: 0 auto;
       display: flex; justify-content: center; align-items: center; gap: 4px;
     }
-    nav button {
+    nav button, nav a {
       border: none; background: transparent; color: #b8c7d9; font: inherit; font-weight: 700;
       padding: 12px 18px; cursor: pointer; border-bottom: 3px solid transparent;
     }
-    nav button:hover { color: #fff; }
+    nav a { text-decoration: none; }
+    nav button:hover, nav a:hover { color: #fff; }
     nav button.active { color: #fff; border-bottom-color: var(--blue); }
     main { width: calc(100% - var(--page-gutter) * 2); max-width: var(--page-max-width); min-width: 0; margin: 18px auto 44px; display: grid; gap: 18px; }
     main > div:not(.hidden) { display: grid; gap: 18px; }
@@ -471,6 +472,7 @@
   <div class="nav-inner">
     <button data-tab="register" class="active">注册</button>
     <button data-tab="accounts">账号</button>
+    <a href="/exports">导出</a>
     <button data-tab="codex">Codex 授权</button>
     <button data-tab="outlook">邮箱池</button>
     <button data-tab="config">配置</button>
@@ -2362,6 +2364,8 @@ async function copySelectedAccountTokens() {
     showToast(`已复制 ${lines.length} 个 Token`);
   } catch(err) { showToast('复制失败: ' + err.message); }
 }
+
+
 
 async function downloadSelectedAccountTxt() {
   const ids = Array.from(ACCOUNT_SELECTED).map(Number);

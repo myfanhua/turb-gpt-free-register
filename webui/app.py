@@ -373,6 +373,12 @@ def create_app(auth_code: str | None = None) -> Flask:
             resp.set_cookie("ui_mode", ui_mode, max_age=60 * 60 * 24 * 365, samesite="Lax")
         return resp
 
+    @app.get("/exports")
+    def account_export_page():
+        response = make_response(render_template("account_export.html"))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     # ----------------------------------------------------------
     # 统计概览
     # ----------------------------------------------------------
@@ -1680,6 +1686,27 @@ def create_app(auth_code: str | None = None) -> Flask:
             source=source, status=status, q=q, limit=max(1, int(limit or 1)), offset=0
         )
         return jsonify(result["items"])
+
+    @app.post("/api/accounts/sub-json-export")
+    def api_accounts_sub_json_export():
+        """按 SUB JSON 中的邮箱匹配本地账号，仅返回导出内容，不写账号或 Token。"""
+        from core.sub_json_export import MAX_JSON_BYTES, export_accounts
+        if request.content_length is not None and request.content_length > MAX_JSON_BYTES:
+            return jsonify({"ok": False, "error": "JSON 文件不能超过 10 MiB"}), 413
+        raw = request.stream.read(MAX_JSON_BYTES + 1)
+        if len(raw) > MAX_JSON_BYTES:
+            return jsonify({"ok": False, "error": "JSON 文件不能超过 10 MiB"}), 413
+        try:
+            payload = json.loads(raw)
+        except (ValueError, UnicodeDecodeError, RecursionError):
+            return jsonify({"ok": False, "error": "文件不是有效的 JSON"}), 400
+        try:
+            result = export_accounts(payload)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        response = jsonify({"ok": True, **result})
+        response.headers["Cache-Control"] = "no-store"
+        return response
 
     @app.post("/api/outlook/import")
     def api_outlook_import():

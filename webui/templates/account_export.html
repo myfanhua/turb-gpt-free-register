@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>账号导出</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; background: #f5f7fb; color: #172033; font: 14px/1.65 system-ui, sans-serif; }
+    main { max-width: 980px; margin: 40px auto; padding: 0 24px; }
+    header, .result-heading { display: flex; align-items: center; justify-content: space-between; gap: 20px; }
+    header { margin-bottom: 26px; }
+    h1 { margin: 0; font-size: 28px; letter-spacing: -.6px; }
+    h2 { margin: 0; font-size: 18px; }
+    h3, p { margin: 8px 0; }
+    .subtitle, .hint { color: #64748b; }
+    .subtitle { margin: 4px 0 0; }
+    a { color: #475569; text-decoration: none; white-space: nowrap; }
+    a:hover { color: #2563eb; }
+    section { padding: 26px; border: 1px solid #e2e8f0; border-radius: 14px; background: #fff; box-shadow: 0 4px 18px #17203304; }
+    .badge { display: inline-block; padding: 2px 9px; border-radius: 5px; background: #eff6ff; color: #2563eb; font-size: 12px; font-weight: 600; margin-left: 8px; }
+    .format { padding: 12px 16px; margin: 18px 0; border-radius: 8px; background: #f8fafc; border: 1px solid #edf1f7; }
+    .format span { display: block; color: #64748b; font-size: 12px; margin-bottom: 4px; }
+    code { color: #334155; overflow-wrap: anywhere; font: 13px/1.7 ui-monospace, monospace; }
+    .upload-zone { margin-top: 22px; padding: 24px 16px; border: 1px dashed #c3d2e8; border-radius: 10px; background: #fbfdff; text-align: center; }
+    .upload-icon { display: inline-flex; padding: 10px; border-radius: 10px; color: #3b82f6; background: #edf4ff; }
+    .upload-icon svg { width: 25px; height: 25px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+    .upload-zone label { display: block; font-size: 15px; font-weight: 600; margin-top: 10px; }
+    button { padding: 9px 16px; border: 0; border-radius: 7px; background: #2563eb; color: #fff; cursor: pointer; font: inherit; font-weight: 600; }
+    .upload-zone button { margin: 14px 0 4px; }
+    button:hover { background: #1d4ed8; }
+    button:disabled, input:disabled { opacity: .5; cursor: not-allowed; }
+    button:focus-visible, input:focus-visible, a:focus-visible, summary:focus-visible { outline: 3px solid #93c5fd; outline-offset: 3px; }
+    #fileInfo { font-size: 12px; color: #64748b; overflow-wrap: anywhere; }
+    .status { padding: 12px 14px; margin: 18px 0 0; border-radius: 8px; background: #f8fafc; color: #64748b; overflow-wrap: anywhere; }
+    .status[data-state="loading"] { color: #1d4ed8; background: #eff6ff; }
+    .status[data-state="success"] { color: #047857; background: #ecfdf5; }
+    .status[data-state="warning"] { color: #92400e; background: #fffbeb; }
+    .status[data-state="error"] { color: #b91c1c; background: #fef2f2; }
+    #exportResults { margin-top: 20px; }
+    .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 20px 0; }
+    .stat { padding: 14px; border-radius: 9px; background: #f8fafc; border: 1px solid #edf1f7; }
+    .stat strong { display: block; font-size: 26px; line-height: 1.3; }
+    .stat span { display: block; color: #64748b; font-size: 12px; margin-top: 5px; }
+    .stat.good strong { color: #059669; }
+    .stat.warn strong { color: #b45309; }
+    details { border-top: 1px solid #edf1f7; padding: 12px 0; }
+    summary { cursor: pointer; font-weight: 600; }
+    pre { max-height: 250px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; background: #f8fafc; padding: 14px; border-radius: 8px; font: 12px/1.9 ui-monospace, monospace; }
+    @media (max-width: 600px) {
+      main { margin: 24px auto; padding: 0 14px; }
+      section { padding: 20px 16px; }
+      header { gap: 12px; align-items: flex-start; }
+      h1 { font-size: 24px; }
+      .stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .result-heading { flex-wrap: wrap; gap: 12px; }
+    }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div><h1>账号导出</h1><p class="subtitle">按 SUB JSON 名单，导出本地账号凭据。</p></div>
+    <a href="/">← 返回控制台</a>
+  </header>
+  <section id="uploadCard" aria-labelledby="subExportTitle" aria-busy="false">
+    <h2 id="subExportTitle">SUB JSON 账号导出<span class="badge">只读匹配</span></h2>
+    <p class="hint">仅提取 JSON 中的邮箱匹配本地账号，不导入或覆盖账号和 Token。</p>
+    <div class="format"><span>TXT 导出格式</span><code>邮箱----ChatGPT密码----2FA密钥----接码URL</code></div>
+    <p class="hint">仅通用 API 接码账号追加接码 URL，缺失字段保留为空。</p>
+    <div class="upload-zone">
+      <span class="upload-icon" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8zM14 2v6h6M12 18v-6m-3 3 3-3 3 3"/></svg></span>
+      <label for="subJsonFile">选择 SUB JSON 文件</label>
+      <p class="hint">支持 sub2api 导出的 .json 文件，最大 10 MiB</p>
+      <button type="button" id="chooseJsonButton" onclick="document.getElementById('subJsonFile').click()" aria-controls="subJsonFile" aria-describedby="fileInfo">选择 JSON 文件</button>
+      <input type="file" id="subJsonFile" accept=".json,application/json" onchange="exportAccountsFromSubJson(this)" hidden>
+      <p id="fileInfo">匹配成功后自动下载 TXT，也可在结果中再次下载。</p>
+    </div>
+    <p id="exportStatus" class="status" role="status" aria-live="polite" data-state="info">选择文件开始匹配，结果将在下方展示。</p>
+  </section>
+  <section id="exportResults" aria-labelledby="resultTitle" hidden>
+    <div class="result-heading"><h2 id="resultTitle">匹配结果</h2><button type="button" id="downloadExportButton" onclick="downloadExport()" disabled>下载 TXT</button></div>
+    <div class="stats">
+      <div class="stat good"><strong id="matchedCount">0</strong><span>可导出账号</span></div>
+      <div class="stat warn"><strong id="missingCount">0</strong><span>本地未找到</span></div>
+      <div class="stat"><strong id="incompleteCount">0</strong><span>字段不完整</span></div>
+      <div class="stat"><strong id="invalidCount">0</strong><span>无效条目</span></div>
+    </div>
+    <p id="resultHint" class="hint"></p>
+    <details id="missingDetails" hidden><summary>本地未找到的账号</summary><pre id="missingList"></pre></details>
+    <details id="incompleteDetails" hidden><summary>缺失字段明细</summary><pre id="incompleteList"></pre></details>
+    <details id="invalidDetails" hidden><summary>无效 JSON 条目</summary><pre id="invalidList"></pre></details>
+  </section>
+</main>
+<script>
+let currentExport = null;
+function showToast(message, state = 'info') {
+  const status = document.getElementById('exportStatus');
+  status.textContent = message;
+  status.dataset.state = state;
+}
+async function api(url, opts) {
+  const r = await fetch(url, opts);
+  const j = await r.json().catch(error => {
+    if (opts?.signal?.aborted || error?.name === 'AbortError') throw error;
+    throw new Error(r.ok ? '服务器响应不是有效的 JSON，请重试' : ('HTTP ' + r.status));
+  });
+  if (!r.ok) throw new Error(j?.error || ('HTTP '+r.status));
+  if (!j || j.ok !== true || !['lines', 'missing', 'invalid', 'incomplete'].every(key => Array.isArray(j[key]))) {
+    throw new Error('服务器响应结构异常，请重试');
+  }
+  return j;
+}
+function resetExportResult() {
+  currentExport = null;
+  document.getElementById('exportResults').hidden = true;
+  document.getElementById('downloadExportButton').disabled = true;
+}
+function renderExportResult(result, filename) {
+  const lines = result.lines || [], missing = result.missing || [];
+  const invalid = result.invalid || [], incomplete = result.incomplete || [];
+  currentExport = lines.length ? {lines, filename} : null;
+  document.getElementById('matchedCount').textContent = lines.length;
+  document.getElementById('missingCount').textContent = missing.length;
+  document.getElementById('incompleteCount').textContent = incomplete.length;
+  document.getElementById('invalidCount').textContent = invalid.length;
+  document.getElementById('downloadExportButton').disabled = !lines.length;
+  document.getElementById('resultHint').textContent = lines.length
+    ? '仅导出已匹配账号。字段不完整的账号保留空字段，请查看下方明细。'
+    : '本次未生成文件。请确认 JSON 中的邮箱已存在于当前本地账号库；此功能不会创建新账号。';
+  document.getElementById('missingList').textContent = missing.join('\n');
+  document.getElementById('incompleteList').textContent = incomplete.map(item => `${item.email}：缺少${item.fields.join('、')}，已保留空字段`).join('\n');
+  document.getElementById('invalidList').textContent = invalid.map(index => `JSON 第 ${index} 项：缺少有效 credentials.email`).join('\n');
+  document.getElementById('missingDetails').hidden = !missing.length;
+  document.getElementById('missingDetails').open = !!missing.length && !lines.length;
+  document.getElementById('incompleteDetails').hidden = !incomplete.length;
+  document.getElementById('invalidDetails').hidden = !invalid.length;
+  document.getElementById('exportResults').hidden = false;
+}
+function downloadExport() {
+  if (!currentExport) return;
+  const blob = new Blob(['\ufeff' + currentExport.lines.join('\n') + '\n'], {type: 'text/plain;charset=utf-8'});
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement('a');
+  link.href = url;
+  link.download = currentExport.filename;
+  document.body.appendChild(link);
+  link.click();
+  setTimeout(() => { URL.revokeObjectURL(url); link.remove(); }, 800);
+}
+async function exportAccountsFromSubJson(input) {
+  const file = input.files && input.files[0];
+  if (!file || input.disabled) return;
+  resetExportResult();
+  document.getElementById('fileInfo').textContent = `${file.name} · ${Math.max(1, Math.ceil(file.size / 1024))} KB`;
+  if (file.size > 10 * 1024 * 1024) {
+    showToast('JSON 文件不能超过 10 MiB，请重新选择。', 'error');
+    input.value = '';
+    return;
+  }
+  input.disabled = true;
+  document.getElementById('chooseJsonButton').disabled = true;
+  document.getElementById('uploadCard').setAttribute('aria-busy', 'true');
+  showToast('正在匹配账号并生成 TXT…', 'loading');
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 30000);
+  try {
+    const payload = JSON.parse((await file.text()).replace(/^\uFEFF/, ''));
+    if (!payload || !Array.isArray(payload.accounts) || !payload.accounts.length) {
+      throw new Error('SUB JSON 必须包含非空 accounts 数组');
+    }
+    if (payload.accounts.length > 5000) throw new Error('单次最多匹配 5000 个账号');
+    // 只传邮箱，保留条目顺序和无效项位置，不上传无关 Token、代理或配置。
+    const accounts = payload.accounts.map(account => ({credentials: {
+      email: typeof account?.credentials?.email === 'string' ? account.credentials.email : null,
+    }}));
+    const result = await api('/api/accounts/sub-json-export', {
+      method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({accounts}), signal: controller.signal,
+    });
+    if (controller.signal.aborted) throw new Error('请求已超时');
+    const lines = result.lines || [];
+    renderExportResult(result, file.name.replace(/\.json$/i, '') + '-accounts.txt');
+    if (lines.length) {
+      downloadExport();
+      const hasIssues = (result.missing || []).length || (result.incomplete || []).length || (result.invalid || []).length;
+      showToast(`已匹配 ${lines.length} 个账号并发起下载。可查看下方结果，或再次下载 TXT。`, hasIssues ? 'warning' : 'success');
+    } else {
+      showToast('未匹配到可导出的本地账号，请查看下方明细。', 'warning');
+    }
+  } catch (error) {
+    showToast(controller.signal.aborted ? '匹配请求超过 30 秒，请稍后重试。' : ('SUB JSON 导出失败：' + error.message), 'error');
+  } finally {
+    clearTimeout(timeout);
+    input.disabled = false;
+    document.getElementById('chooseJsonButton').disabled = false;
+    input.value = '';
+    document.getElementById('uploadCard').setAttribute('aria-busy', 'false');
+  }
+}
+</script>
+</body>
+</html>

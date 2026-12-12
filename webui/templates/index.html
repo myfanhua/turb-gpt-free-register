@@ -272,15 +272,17 @@
       background: transparent; border: none; width: auto; max-width: none;
     }
     .app-sidebar .sidebar-nav button,
+    .app-sidebar .sidebar-nav a.sidebar-item,
     .app-sidebar .sidebar-nav button.sidebar-item {
       width: 100%; display: flex; align-items: center; gap: 10px;
       border: none; border-bottom: none; border-radius: 10px;
       background: transparent; color: #475569;
       font: inherit; font-size: 14px; font-weight: 600;
-      padding: 10px 12px; cursor: pointer; text-align: left;
+      padding: 10px 12px; cursor: pointer; text-align: left; text-decoration: none;
       transition: background .15s ease, color .15s ease;
     }
-    .app-sidebar .sidebar-nav button:hover {
+    .app-sidebar .sidebar-nav button:hover,
+    .app-sidebar .sidebar-nav a.sidebar-item:hover {
       color: #0f172a; background: #f8fafc;
     }
     .app-sidebar .sidebar-nav button.active {
@@ -2058,6 +2060,10 @@
       </svg>
       <span class="sidebar-item-label">账号</span>
     </button>
+    <a href="/exports" class="sidebar-item">
+      <svg class="sidebar-item-icon" viewBox="0 0 24 24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg>
+      <span class="sidebar-item-label">导出</span>
+    </a>
     <button type="button" data-tab="codex" class="sidebar-item">
       <svg class="sidebar-item-icon" viewBox="0 0 24 24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
@@ -4583,6 +4589,8 @@ function copySelectedAccountEmails() {
   copyText(emails.join('\n'));
   showToast(`已复制 ${emails.length} 个邮箱`);
 }
+
+
 
 async function downloadSelectedAccountTxt() {
   const ids = Array.from(ACCOUNT_SELECTED).map(Number);

@@ -712,6 +712,8 @@ def _extract_registration_password(row: dict) -> str:
         extra = extra_raw
     else:
         extra = {}
+    if not isinstance(extra, dict):
+        extra = {}
     return str(extra.get("registration_password") or row.get("registration_password") or "").strip()
 
 
@@ -2041,6 +2043,35 @@ def list_accounts_page(
         )
         items = [_decorate_account(row) for row in candidates]
         return {"items": items, "total": total, "offset": offset, "limit": limit, "revision": f"{total}:{latest}"}
+
+
+def get_account_export_rows(emails: list[str]) -> list[dict]:
+    """按邮箱名单读取账号与通用 API 地址；同一只读快照，不全表加载邮箱池。"""
+    _ensure_sqlite()
+    rows, links = {}, {}
+    with closing(_sqlite_conn()) as conn, conn:
+        conn.execute("BEGIN")
+        for start in range(0, len(emails), 500):
+            chunk = emails[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for record in conn.execute(
+                f"SELECT email,payload FROM accounts WHERE account_email_lower(email) IN ({placeholders}) ORDER BY id",
+                chunk,
+            ):
+                rows.setdefault(record["email"].lower(), json.loads(record["payload"]))
+        generic = [email for email, row in rows.items() if row.get("email_source") == "generic_api"]
+        for start in range(0, len(generic), 500):
+            chunk = generic[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            for record in conn.execute(
+                f"SELECT email,payload FROM email_pool WHERE source=? AND account_email_lower(email) IN ({placeholders}) ORDER BY id",
+                [_EMAIL_SOURCES["generic_api"], *chunk],
+            ):
+                links.setdefault(record["email"].lower(), json.loads(record["payload"]).get("code_url") or "")
+    for email, link in links.items():
+        if link:
+            rows[email]["code_url"] = link
+    return [rows[email] for email in emails if email in rows]
 
 
 def get_account(acc_id: int) -> dict | None:
