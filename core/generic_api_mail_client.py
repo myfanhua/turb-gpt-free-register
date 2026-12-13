@@ -97,6 +97,8 @@ def _cache_busted_url(url: str, attempt: int) -> str:
 class GenericApiEmailAccount:
     email: str
     code_url: str
+    pool_id: int | None = None
+    claim_token: str | None = None
 
 
 def _public_inbox_latest_code_url(code_url: str) -> str | None:
@@ -653,7 +655,8 @@ def pick_account() -> GenericApiEmailAccount:
         raise GenericApiMailError(
             f"通用 API 邮箱池没有可用账号: {summary}. 请在 WebUI 邮箱池导入：邮箱----取码地址"
         )
-    account = GenericApiEmailAccount(email=row["email"], code_url=row["code_url"])
+    account = GenericApiEmailAccount(email=row["email"], code_url=row["code_url"],
+                                     pool_id=row.get("id"), claim_token=row.get("claim_token"))
     _CONTEXT_CACHE[account.email] = account
     logger.info(f"[GenericAPI] 选中邮箱: {account.email}（DB id={row.get('id')}）")
     return account
@@ -687,15 +690,20 @@ def get_account_context(email: str) -> GenericApiEmailAccount | None:
     row = get_generic_api_email_by_email(email)
     if row is None:
         return None
-    account = GenericApiEmailAccount(email=row["email"], code_url=row["code_url"])
+    account = GenericApiEmailAccount(email=row["email"], code_url=row["code_url"],
+                                     pool_id=row.get("id"), claim_token=row.get("claim_token"))
     _CONTEXT_CACHE[email] = account
     return account
 
 
-def release_account(email: str, status: str = "available", note: str | None = None) -> None:
+def release_account(email: str, status: str = "available", note: str | None = None,
+                    *, pool_id=None, claim_token=None) -> bool:
     from core.db import release_generic_api_email
-    release_generic_api_email(email, status=status, note=note)
-    _CONTEXT_CACHE.pop(email, None)
+    changed = release_generic_api_email(email, status=status, note=note, pool_id=pool_id, claim_token=claim_token)
+    cached = _CONTEXT_CACHE.get(email)
+    if changed or (cached is not None and (claim_token is None or cached.claim_token == claim_token)):
+        _CONTEXT_CACHE.pop(email, None)
+    return changed
 
 
 def _fetch_poll_payload(

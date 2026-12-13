@@ -150,14 +150,14 @@ def _prepare_registration_args() -> tuple[str | None, str, str]:
     return email, name, birthday
 
 
-def _release_unconsumed_job_email(email: str | None, reason: str) -> None:
+def _release_unconsumed_job_email(email: str | None, reason: str, *, context: dict | None = None) -> None:
     """任务失败兜底：只回收尚未生成账号、仍处于 used 的邮箱领取。"""
     if not email:
         return
     try:
         from core.email_provider import release_email_if_unconsumed
 
-        release_email_if_unconsumed(email, note=f"任务未消耗，已自动回收: {reason[:180]}")
+        release_email_if_unconsumed(email, note=f"任务未消耗，已自动回收: {reason[:180]}", **({"context": context} if context else {}))
     except Exception:
         logger.exception("[Service] 回收未消耗邮箱失败: %s", email)
 
@@ -190,19 +190,37 @@ def _should_disable_failed_registration_email(error: object) -> bool:
     )
 
 
-def _disable_job_email(email: str | None, reason: str) -> bool:
+def _disable_job_email(email: str | None, reason: str, *, context: dict | None = None) -> bool:
     """把本次任务邮箱停用，避免后续再次领取。"""
     if not email:
         return False
     try:
         from core.email_provider import release_email
 
-        source = release_email(email, status="disabled", note=f"自动停用: {reason[:180]}")
+        source = release_email(email, status="disabled", note=f"自动停用: {reason[:180]}", **({"context": context} if context else {}))
         logger.warning("[Service] 已自动停用邮箱: source=%s email=%s reason=%s", source, email, reason[:220])
         return True
     except Exception:
         logger.exception("[Service] 自动停用邮箱失败: %s", email)
         return False
+
+
+def _apply_registration_email_disposition(result) -> bool:
+    """停用是终态处置；写回失败也不能再走 available 回收分支。"""
+    if not isinstance(result, dict):
+        return False
+    plan = result.get("email_disposition")
+    if not isinstance(plan, dict) or plan.get("source") != "generic_api" or plan.get("status") != "disabled":
+        return False
+    if plan.get("applied") is not True:
+        try:
+            from core.email_provider import release_email
+            release_email(result.get("email") or "", status="disabled",
+                          note="user/register 返回 HTTP 400 invalid_auth_step，自动停用", context=plan)
+            plan["applied"] = True
+        except Exception:
+            logger.exception("[Service] 邮箱停用重试失败，保留隔离，不恢复 available")
+    return True
 
 
 def _normalize_workers(max_workers: int | None) -> int:
@@ -302,7 +320,11 @@ def _run_one_job(job_id: int, log_file: str) -> None:
         log_logger.info("[Job %s] 任务不存在、已取消/结束或已被领取，跳过执行", job_id)
         return
 
+    from core.email_provider import clear_acquired_email_context, get_acquired_email_context
+    clear_acquired_email_context()
     email: str | None = None
+    cleanup_options = {}
+    disposition_handled = False
     resume = False
     try:
         with _JobLogContext(log_file):
@@ -324,9 +346,11 @@ def _run_one_job(job_id: int, log_file: str) -> None:
             db.update_job(job_id, email=email)
             check_stop_requested()
             def _on_email_acquired(acquired_email: str) -> None:
-                nonlocal email
+                nonlocal email, cleanup_options
                 email = str(acquired_email or "").strip() or None
                 if email:
+                    context = get_acquired_email_context(email)
+                    cleanup_options = {"context": context} if context else {}
                     db.update_job(job_id, email=email)
                     log_logger.info(f"[Job {job_id}] 页面已找到邮箱输入框，已分配邮箱: {email}")
 
@@ -337,8 +361,12 @@ def _run_one_job(job_id: int, log_file: str) -> None:
                 on_email_acquired=_on_email_acquired,
                 **({"resume_registration": True} if resume else {}),
             )
+            if isinstance(result, dict) and result.get("email_context"):
+                cleanup_options = {"context": result["email_context"]}
+            disposition_handled = _apply_registration_email_disposition(result)
             if is_stop_requested(job_id):
-                _release_unconsumed_job_email(email, "用户手动停止")
+                if not disposition_handled:
+                    _release_unconsumed_job_email(email, "用户手动停止", **cleanup_options)
                 _finish_active_job(
                     job_id,
                     status="stopped",
@@ -375,13 +403,15 @@ def _run_one_job(job_id: int, log_file: str) -> None:
                     completed_at=datetime.now().isoformat(timespec="seconds"),
                 )
                 email_to_handle = str(result_email or email or "").strip()
-                if not resume and _should_disable_failed_registration_email(err):
-                    _disable_job_email(email_to_handle, str(err))
-                else:
-                    _release_unconsumed_job_email(email_to_handle, str(err))
+                if not disposition_handled:
+                    if not resume and _should_disable_failed_registration_email(err):
+                        _disable_job_email(email_to_handle, str(err), **cleanup_options)
+                    else:
+                        _release_unconsumed_job_email(email_to_handle, str(err), **cleanup_options)
                 log_logger.error(f"[Job {job_id}] 失败: {err}")
     except StopRequested as exc:
-        _release_unconsumed_job_email(email, str(exc))
+        if not disposition_handled:
+            _release_unconsumed_job_email(email, str(exc), **cleanup_options)
         log_logger.warning(f"[Job {job_id}] 已停止: {exc}")
         _finish_active_job(
             job_id,
@@ -391,10 +421,11 @@ def _run_one_job(job_id: int, log_file: str) -> None:
         )
     except Exception as exc:
         err_text = f"{type(exc).__name__}: {exc}"
-        if not resume and _should_disable_failed_registration_email(err_text):
-            _disable_job_email(email, err_text)
-        else:
-            _release_unconsumed_job_email(email, err_text)
+        if not disposition_handled:
+            if not resume and _should_disable_failed_registration_email(err_text):
+                _disable_job_email(email, err_text, **cleanup_options)
+            else:
+                _release_unconsumed_job_email(email, err_text, **cleanup_options)
         if is_stop_requested(job_id):
             log_logger.warning(f"[Job {job_id}] 停止中捕获异常，按停止处理: {type(exc).__name__}: {exc}")
             _finish_active_job(
@@ -412,6 +443,7 @@ def _run_one_job(job_id: int, log_file: str) -> None:
             completed_at=datetime.now().isoformat(timespec="seconds"),
         )
     finally:
+        clear_acquired_email_context()
         _deactivate_job(job_id)
 
 

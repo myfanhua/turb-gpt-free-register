@@ -2927,51 +2927,77 @@ def import_generic_api_emails(records: list[dict]) -> tuple[int, int]:
         return inserted, skipped
 
 
+def _select_generic_api_email(conn, email=None, *, pool_id=None, available=False):
+    where, params = ["source=?"], [_EMAIL_SOURCES["generic_api"]]
+    if available:
+        where.append("status='available'")
+    else:
+        where.append("account_email_lower(email)=?")
+        params.append(str(email or "").lower())
+    if pool_id is not None:
+        where.append("id=?")
+        params.append(int(pool_id))
+    record = conn.execute("SELECT payload FROM email_pool WHERE " + " AND ".join(where)
+                          + " ORDER BY id LIMIT 1", params).fetchone()
+    return json.loads(record["payload"]) if record else None
+
+
+@contextmanager
+def _generic_api_email_for_update(email=None, *, pool_id=None, claim_token=None, available=False):
+    """调用方持有 _LOCK；只改本条记录，事务内校验来源、ID 和领取代次。"""
+    _ensure_sqlite()
+    with closing(_sqlite_conn()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = _select_generic_api_email(conn, email, pool_id=pool_id, available=available)
+        if row is not None and claim_token is not None and row.get("claim_token") != claim_token:
+            row = None
+        before = json.dumps(row, ensure_ascii=False)
+        yield row, conn
+        if row is None or json.dumps(row, ensure_ascii=False) == before:
+            return
+        row["code_url"] = _normalize_generic_api_code_url(row.get("code_url"))
+        row["copy_line"] = _generic_api_email_line(row)
+        row["updated_at"] = _now()
+        conn.execute("UPDATE email_pool SET status=?,updated_at=?,payload=? WHERE id=? AND source=?",
+                     (str(row.get("status") or ""), row["updated_at"], json.dumps(row, ensure_ascii=False),
+                      int(row["id"]), _EMAIL_SOURCES["generic_api"]))
+
+
 def claim_next_generic_api_email() -> dict | None:
-    """原子领取一个可用通用 API 邮箱并标记为 used。"""
-    with _LOCK:
-        rows = sorted(_load_generic_api_emails(), key=lambda x: int(x.get("id") or 0))
-        row = next((r for r in rows if r.get("status") == "available"), None)
+    """原子领取一个可用通用 API 邮箱；领取标识防止旧任务改到新一轮领取。"""
+    with _LOCK, _generic_api_email_for_update(available=True) as (row, _):
         if row is None:
             return None
-        row["status"] = "used"
-        row["used_at"] = _now()
-        row["note"] = None
-        _save_generic_api_emails(rows)
+        row.update(status="used", used_at=_now(), note=None, claim_token=uuid.uuid4().hex)
         return _decorate_generic_api_email(row)
 
 
-def release_generic_api_email(email: str, status: str = "available", note: str | None = None) -> None:
-    """把通用 API 邮箱状态改回 available，或标记为 failed/used。"""
-    with _LOCK:
-        rows = _load_generic_api_emails()
-        row = _find_by_email(rows, email)
+def release_generic_api_email(email: str, status: str = "available", note: str | None = None,
+                              *, pool_id=None, claim_token=None) -> bool:
+    with _LOCK, _generic_api_email_for_update(email, pool_id=pool_id, claim_token=claim_token) as (row, _):
         if row is None:
-            return
+            return False
         row["status"] = status
         if status == "available":
             row["used_at"] = None
+            row.pop("claim_token", None)
         elif status in ("used", "failed", "disabled"):
             row["used_at"] = row.get("used_at") or _now()
         if note is not None:
             row["note"] = note
-        _save_generic_api_emails(rows)
+        return True
 
 
-def release_unconsumed_generic_api_email(email: str, note: str | None = None) -> bool:
-    """原子回收未生成本地账号且仍为 used 的通用 API 邮箱。"""
-    with _LOCK:
-        if _find_by_email(_load_accounts(), email) is not None:
+def release_unconsumed_generic_api_email(email: str, note: str | None = None,
+                                         *, pool_id=None, claim_token=None) -> bool:
+    """同一事务校验未注册且本轮仍为 used；不覆盖已停用/新领取/新导入的记录。"""
+    with _LOCK, _generic_api_email_for_update(email, pool_id=pool_id, claim_token=claim_token) as (row, conn):
+        if row is None or row.get("status") != "used" or _select_account(conn, email=email) is not None:
             return False
-        rows = _load_generic_api_emails()
-        row = _find_by_email(rows, email)
-        if row is None or row.get("status") != "used":
-            return False
-        row["status"] = "available"
-        row["used_at"] = None
+        row.update(status="available", used_at=None)
+        row.pop("claim_token", None)
         if note is not None:
             row["note"] = note
-        _save_generic_api_emails(rows)
         return True
 
 
@@ -2993,7 +3019,9 @@ def generic_api_email_pool_summary() -> dict:
 
 def get_generic_api_email_by_email(email: str) -> dict | None:
     with _LOCK:
-        row = _find_by_email(_load_generic_api_emails(), email)
+        _ensure_sqlite()
+        with closing(_sqlite_conn()) as conn:
+            row = _select_generic_api_email(conn, email)
         return _decorate_generic_api_email(row) if row else None
 
 

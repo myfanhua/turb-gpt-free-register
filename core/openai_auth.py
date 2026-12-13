@@ -41,6 +41,10 @@ class EmailOtpInvalidError(RuntimeError):
     """邮箱验证码无效/过期，可重新发送后重试。"""
 
 
+class RegistrationInvalidAuthStepError(RuntimeError):
+    """user/register 明确返回 HTTP 400 invalid_auth_step。"""
+
+
 class AccountUnusableError(Exception):
     """
     邮箱对应的 OpenAI 账号已废（删除/停用/封禁），再试也是同样结果。
@@ -709,6 +713,10 @@ def register_user(
     resp = session.post(url, headers=headers, data=body)
     if resp.status_code != 200:
         logger.error("[步骤7] user/register 失败 status=%s body=%s", resp.status_code, (resp.text or "")[:500])
+    if resp.status_code == 400 and _extract_error_code(resp) == "invalid_auth_step":
+        error = RegistrationInvalidAuthStepError("user/register 失败: HTTP 400 invalid_auth_step")
+        error.response = resp
+        raise error
     return parse_auth_step_response(resp, "user/register")
 
 

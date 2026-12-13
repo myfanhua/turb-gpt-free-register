@@ -19,11 +19,43 @@ EMAIL_SOURCE 支持单个或多个来源：
 """
 import logging
 import json
+import threading
 from typing import Iterable
 
 logger = logging.getLogger(__name__)
 
 _VALID_SOURCES = ("outlook", "generic_api", "imap", "cloudflare_domain", "cloudflare", "gptmail", "mailnest", "cloudmail", "remail", "xigua", "mailcode")
+
+_CLAIM_CONTEXT = threading.local()
+
+
+def get_acquired_email_context(email: str, context: dict | None = None) -> dict:
+    value = context if context is not None else getattr(_CLAIM_CONTEXT, "value", None)
+    if (isinstance(value, dict) and str(value.get("email") or "").lower() == str(email or "").lower()
+            and value.get("source") in _VALID_SOURCES):
+        return dict(value)
+    if context is not None:
+        raise ValueError("邮箱领取上下文与目标邮箱不匹配")
+    return {}
+
+
+def clear_acquired_email_context(email: str | None = None) -> None:
+    if email is None or get_acquired_email_context(email):
+        _CLAIM_CONTEXT.value = None
+
+
+def _remember_acquired_email(email: str, source: str, *, pool_id=None, claim_token=None) -> None:
+    previous = get_acquired_email_context(email)
+    value = {"email": email, "source": source}
+    if source == "generic_api":
+        pool_id = pool_id if isinstance(pool_id, int) else previous.get("pool_id")
+        claim_token = claim_token if isinstance(claim_token, str) else previous.get("claim_token")
+        if pool_id is not None:
+            value["pool_id"] = pool_id
+        if claim_token:
+            value["claim_token"] = claim_token
+    _CLAIM_CONTEXT.value = value
+
 
 
 def get_saved_email_context_metadata(email: str, source: str) -> dict:
@@ -108,7 +140,9 @@ def _pick_from_source(source: str) -> str:
         return pick_domain_email()
     if source == "generic_api":
         from core.generic_api_mail_client import pick_account
-        return pick_account().email
+        account = pick_account()
+        _remember_acquired_email(account.email, source, pool_id=getattr(account, "pool_id", None), claim_token=getattr(account, "claim_token", None))
+        return account.email
     if source == "imap":
         from core.imap_mail_client import pick_account
         return pick_account().email
@@ -138,7 +172,9 @@ def acquire_email() -> str:
     last_exc: Exception | None = None
     for source in sources:
         try:
+            clear_acquired_email_context()
             email = _pick_from_source(source)
+            _remember_acquired_email(email, source)
             logger.info(f"[EmailProvider] 使用邮箱来源: {source}, email={email}")
             return email
         except StopRequested:
@@ -155,7 +191,9 @@ def acquire_email_from_source(source: str) -> str:
     source = str(source or "").strip().lower()
     if source not in _VALID_SOURCES:
         raise ValueError(f"不支持的邮箱来源: {source}")
+    clear_acquired_email_context()
     email = _pick_from_source(source)
+    _remember_acquired_email(email, source)
     logger.info("[EmailProvider] 指定来源领取邮箱: source=%s, email=%s", source, email)
     return email
 
@@ -182,7 +220,10 @@ def acquire_email_after_input(email: str | None = None) -> str:
 
 
 def resolve_email_source(email: str) -> str:
-    """根据邮箱判断实际来源，已注册账号优先使用落库来源。"""
+    """优先使用本次领取绑定；未领取时按已注册账号和邮箱池解析。"""
+    acquired = get_acquired_email_context(email)
+    if acquired:
+        return acquired["source"]
     # 已注册账号的 email_source 是注册时的最终来源。必须先读它，不能因为
     # 当前进程里恰好残留了其它邮箱池上下文，或邮箱池顺序发生变化，就把同一
     # 地址误判到另一个服务商。
@@ -359,9 +400,10 @@ def email_material_line(email: str, source: str | None = None) -> str:
     return str(email or "")
 
 
-def release_email(email: str, status: str = "available", note: str | None = None) -> str:
+def release_email(email: str, status: str = "available", note: str | None = None, *, context: dict | None = None) -> str:
     """按邮箱实际来源回收状态，返回来源名。"""
-    source = resolve_email_source(email)
+    acquired = get_acquired_email_context(email, context)
+    source = acquired.get("source") or resolve_email_source(email)
     if source == "gptmail":
         from core.gptmail_client import release_account
         release_account(email, status=status, note=note)
@@ -373,7 +415,10 @@ def release_email(email: str, status: str = "available", note: str | None = None
         release_domain_email(email, status=status, note=note)
     elif source == "generic_api":
         from core.generic_api_mail_client import release_account
-        release_account(email, status=status, note=note)
+        changed = release_account(email, status=status, note=note,
+                                  pool_id=acquired.get("pool_id"), claim_token=acquired.get("claim_token"))
+        if acquired and not changed:
+            raise LookupError("通用 API 邮箱领取记录已删除或已被新任务领取，不修改其他记录")
     elif source == "imap":
         from core.imap_mail_client import release_account
         release_account(email, status=status, note=note)
@@ -395,21 +440,24 @@ def release_email(email: str, status: str = "available", note: str | None = None
     else:
         from core.outlook_client import release_account
         release_account(email, status=status, note=note)
+    clear_acquired_email_context(email)
     return source
 
 
-def release_email_if_unconsumed(email: str, note: str | None = None) -> bool:
+def release_email_if_unconsumed(email: str, note: str | None = None, *, context: dict | None = None) -> bool:
     """回收仍停留在 used 的任务领取，且绝不覆盖已注册/已判废状态。"""
     if not (email or "").strip():
         return False
 
-    source = resolve_email_source(email)
+    acquired = get_acquired_email_context(email, context)
+    source = acquired.get("source") or resolve_email_source(email)
     from core import db
 
     if source == "outlook":
         changed = db.release_unconsumed_outlook(email, note=note)
     elif source == "generic_api":
-        changed = db.release_unconsumed_generic_api_email(email, note=note)
+        changed = db.release_unconsumed_generic_api_email(email, note=note,
+                                                         pool_id=acquired.get("pool_id"), claim_token=acquired.get("claim_token"))
     elif source == "imap":
         changed = db.release_unconsumed_imap_email(email, note=note)
     elif source == "cloudflare_domain":
@@ -418,7 +466,7 @@ def release_email_if_unconsumed(email: str, note: str | None = None) -> bool:
         # 临时邮箱不重新进入本地池，只清理进程上下文；已有本地账号时保留上下文。
         if db.get_account_by_email(email) is not None:
             return False
-        release_email(email, status="available", note=note)
+        release_email(email, status="available", note=note, **({"context": acquired} if acquired else {}))
         changed = True
 
     if changed:
