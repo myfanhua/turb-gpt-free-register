@@ -2775,8 +2775,8 @@ def create_app(auth_code: str | None = None) -> Flask:
             count = int(data.get("count", 1))
         except (TypeError, ValueError):
             return jsonify({"ok": False, "error": "count 非法"}), 400
-        if count < 1 or count > 500:
-            return jsonify({"ok": False, "error": "count 需在 1~500 之间"}), 400
+        if count < 1 or count > 2000:
+            return jsonify({"ok": False, "error": "count 需在 1~2000 之间"}), 400
 
         # workers 控制本次新提交任务使用的线程池；若和上次不同，服务层会为新任务切换到新池。
         try:
