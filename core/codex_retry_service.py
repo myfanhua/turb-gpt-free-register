@@ -206,6 +206,12 @@ def run_worker(
 
         from core.codex_oauth import run_codex_oauth
 
+        # 批量排队后也可能刚被其他任务标记，执行前再检查一次。
+        if batch_label and (db.get_account_by_email(email) or {}).get("codex_batch_excluded"):
+            result = {"status": "skipped", "ok": False, "message": "账号已标记排除 Codex 批次，请先手动清除标记"}
+            _write_status(email, reservation, "skipped", result["message"])
+            return result
+
         path = Path(target_log_path) if target_log_path else log_path(email)
         path.parent.mkdir(parents=True, exist_ok=True)
         if clear_log:

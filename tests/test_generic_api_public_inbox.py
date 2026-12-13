@@ -27,6 +27,9 @@ class _Session:
         self.proxies = {}
         self.trust_env = True
 
+    def close(self):
+        self.closed = True
+
     def get(self, url, **_kwargs):
         self.urls.append(url)
         return _Response({

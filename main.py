@@ -781,6 +781,7 @@ def run_registration(
         #   2. 创建接口通过后失败：远端已消耗这个邮箱，直接废弃，避免重复注册。
         #   3. 创建接口通过前的普通失败：邮箱还可以下次继续尝试，放回 available。
         from core.openai_auth import AccountUnusableError, RegistrationInvalidAuthStepError
+        from core.generic_api_mail_client import GenericApiInvalidKeyError
         account_dead = isinstance(e, AccountUnusableError)
         context_options = {"context": email_context} if email_context else {}
         try:
@@ -792,15 +793,18 @@ def run_registration(
                         note=f"账号已废弃，邮箱不可用: {str(e)[:180]}", **context_options,
                     )
                     logger.warning(f"[邮箱:{src}] {email} 账号已废弃，标记为 failed，不再重新注册")
-                elif isinstance(e, RegistrationInvalidAuthStepError) and ((email_context or {}).get("source") or resolve_email_source(email)) == "generic_api":
+                elif isinstance(e, (RegistrationInvalidAuthStepError, GenericApiInvalidKeyError)) and ((email_context or {}).get("source") or resolve_email_source(email)) == "generic_api":
+                    disable_note = ("取码接口返回 HTTP 403 无效的 API Key，自动停用"
+                                    if isinstance(e, GenericApiInvalidKeyError) else
+                                    "user/register 返回 HTTP 400 invalid_auth_step，自动停用")
                     email_disposition = {**(email_context or {}), "email": email, "source": "generic_api",
-                                         "status": "disabled", "applied": False}
+                                         "status": "disabled", "applied": False, "note": disable_note}
                     src = release_email(
                         email, status="disabled",
-                        note="user/register 返回 HTTP 400 invalid_auth_step，自动停用", context=email_disposition,
+                        note=disable_note, context=email_disposition,
                     )
                     email_disposition["applied"] = True
-                    logger.warning("[邮箱:%s] %s 注册返回 invalid_auth_step，已停用，不再放回可用池", src, email)
+                    logger.warning("[邮箱:%s] %s %s，不再放回可用池", src, email, disable_note)
                 elif credentials_saved or password_saved or resume_registration:
                     logger.info("[注册] 已保存可恢复凭证，保留账号和邮箱状态供继续注册/补跑：%s", email)
                 elif create_acknowledged:

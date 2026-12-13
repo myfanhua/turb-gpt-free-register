@@ -6,13 +6,13 @@ MAX_ACCOUNTS = 5000
 MAX_JSON_BYTES = 10 * 1024 * 1024
 
 
-def extract_emails(payload: dict) -> tuple[list[str], list[int]]:
+def _extract_entries(payload: dict) -> tuple[list[str], list[int], list[dict]]:
     accounts = payload.get("accounts") if isinstance(payload, dict) else None
     if not isinstance(accounts, list) or not accounts:
         raise ValueError("SUB JSON 必须包含非空 accounts 数组")
     if len(accounts) > MAX_ACCOUNTS:
         raise ValueError(f"单次最多匹配 {MAX_ACCOUNTS} 个账号")
-    emails, invalid, seen = [], [], set()
+    emails, invalid, duplicates, seen = [], [], [], {}
     for index, account in enumerate(accounts, 1):
         credentials = account.get("credentials") if isinstance(account, dict) else None
         email = credentials.get("email") if isinstance(credentials, dict) else None
@@ -26,12 +26,19 @@ def extract_emails(payload: dict) -> tuple[list[str], list[int]]:
             continue
         if email not in seen:
             emails.append(email)
-            seen.add(email)
+            seen[email] = index
+        else:
+            duplicates.append({"email": email, "index": index, "first_index": seen[email]})
+    return emails, invalid, duplicates
+
+
+def extract_emails(payload: dict) -> tuple[list[str], list[int]]:
+    emails, invalid, _ = _extract_entries(payload)
     return emails, invalid
 
 
 def export_accounts(payload: dict) -> dict:
-    emails, invalid = extract_emails(payload)
+    emails, invalid, duplicates = _extract_entries(payload)
     rows = {str(row["email"]).lower(): row for row in db.get_account_export_rows(emails)}
     lines, missing, incomplete = [], [], []
     for email in emails:
@@ -63,4 +70,6 @@ def export_accounts(payload: dict) -> dict:
         if fields:
             incomplete.append({"email": email, "fields": fields})
     return {"lines": lines, "exported_count": len(lines), "matched_count": len(rows),
+            "input_count": len(payload["accounts"]), "unique_count": len(emails),
+            "duplicate_count": len(duplicates), "duplicates": duplicates,
             "missing": missing, "invalid": invalid, "incomplete": incomplete}

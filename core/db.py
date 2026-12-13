@@ -185,6 +185,7 @@ def _ensure_sqlite() -> None:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     status TEXT NOT NULL, target INTEGER NOT NULL, workers INTEGER NOT NULL,
                     free_no_trial INTEGER NOT NULL, never_succeeded INTEGER NOT NULL,
+                    date_from TEXT, date_to TEXT,
                     created_at TEXT NOT NULL, completed_at TEXT, reason TEXT NOT NULL DEFAULT ''
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS one_active_codex_batch
@@ -206,6 +207,14 @@ def _ensure_sqlite() -> None:
                     value TEXT NOT NULL
                 );
             """)
+            # 旧批次日期字段默认为 NULL；持写锁后再查列，兼容多进程首次升级。
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(codex_batches)")}
+            if not {"date_from", "date_to"} <= columns:
+                conn.execute("BEGIN IMMEDIATE")
+                columns = {row[1] for row in conn.execute("PRAGMA table_info(codex_batches)")}
+                for column in ("date_from", "date_to"):
+                    if column not in columns:
+                        conn.execute(f"ALTER TABLE codex_batches ADD COLUMN {column} TEXT")
             for table in {"accounts", "email_pool", "registration_jobs"}:
                 conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_status ON {table}(status, id DESC)")
                 conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_archived ON {table}(archived, id DESC)")
@@ -216,6 +225,8 @@ def _ensure_sqlite() -> None:
             conn.execute("CREATE INDEX IF NOT EXISTS idx_registration_jobs_updated ON registration_jobs(updated_at DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_registration_jobs_root_status ON registration_jobs(CAST(json_extract(payload, '$.root_job_id') AS INTEGER), status, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_accounts_email_lower ON accounts(account_email_lower(email), id)")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_accounts_codex_batch_excluded ON accounts(id DESC) "
+                         "WHERE COALESCE(json_extract(payload,'$.codex_batch_excluded'),0)=1")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_email_pool_source_status ON email_pool(source, status, id DESC)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_email_pool_email_lower ON email_pool(account_email_lower(email), source, id)")
             conn.execute("CREATE INDEX IF NOT EXISTS idx_codex_accounts_archived ON codex_accounts(archived, id DESC)")
@@ -1387,6 +1398,10 @@ def update_account_codex_status(email: str, codex_status: str, codex_error: str 
             row["codex_ever_succeeded"] = True
         row["codex_status"] = codex_status
         row["codex_error"] = codex_error
+        if codex_status == "invalid_session":
+            row["codex_batch_excluded"] = True
+            row["codex_batch_excluded_reason"] = codex_error or "Codex 登录会话失效 invalid_state"
+            row["codex_batch_excluded_at"] = _now()
         if str(codex_status or "").strip().lower() == "deactivated":
             # Codex 授权阶段判定为 deactivated，按账号废号处理，便于账号列表统一筛选。
             row["live_check_status"] = "deactivated"
@@ -1395,6 +1410,31 @@ def update_account_codex_status(email: str, codex_status: str, codex_error: str 
             row["live_checked_at"] = _now()
         row["updated_at"] = _now()
         return True
+
+
+def codex_batch_exclusions(page: int = 1, limit: int = 50) -> dict:
+    """分页读取排除记录，不返回账号密码、Token 或完整 payload。"""
+    _ensure_sqlite()
+    where = "COALESCE(json_extract(payload,'$.codex_batch_excluded'),0)=1"
+    with closing(_sqlite_conn()) as conn, conn:
+        conn.execute('BEGIN')
+        total = conn.execute('SELECT COUNT(*) FROM accounts WHERE ' + where).fetchone()[0]
+        pages = max(1, (total + limit - 1) // limit)
+        page = min(page, pages)
+        rows = conn.execute("SELECT id,email,json_extract(payload,'$.codex_batch_excluded_reason') AS reason,"
+                            "json_extract(payload,'$.codex_batch_excluded_at') AS marked_at FROM accounts WHERE "
+                            + where + " ORDER BY id DESC LIMIT ? OFFSET ?", (limit, (page - 1) * limit))
+        return dict(accounts=[dict(r) for r in rows], total=total, page=page, pages=pages)
+
+
+def clear_codex_batch_exclusions(ids: list[int]) -> int:
+    _ensure_sqlite()
+    with _LOCK, closing(_sqlite_conn()) as conn, conn:
+        now = _now()
+        result = conn.execute("UPDATE accounts SET payload=json_set(payload,'$.codex_batch_excluded',json('false'),"
+                              "'$.updated_at',?),updated_at=? WHERE COALESCE(json_extract(payload,'$.codex_batch_excluded'),0)=1 "
+                              "AND id IN (" + ','.join('?' for _ in ids) + ')', [now, now, *ids])
+        return result.rowcount
 
 
 def claim_account_codex_agent(acc_id: int, trigger: str = "manual", *, run_id: str | None = None) -> bool:

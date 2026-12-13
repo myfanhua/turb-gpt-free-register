@@ -17,6 +17,7 @@ import base64
 import html as html_lib
 from datetime import datetime
 from dataclasses import dataclass
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import quote, unquote, urlparse, urlunparse, parse_qsl, urlencode
 
@@ -51,6 +52,23 @@ _YANGYANG_OPENAI_SUBJECT_HINTS = (
 
 class GenericApiMailError(RuntimeError):
     """通用 API 取码邮箱错误。"""
+
+
+class GenericApiInvalidKeyError(GenericApiMailError):
+    """取码接口明确拒绝 API Key，继续轮询无法恢复。"""
+
+
+def _raise_for_invalid_api_key(resp):
+    """只把明确的 403 JSON 无效 Key 响应作为终态，普通拒绝仍可重试。"""
+    if resp.status_code != 403:
+        return
+    try:
+        payload = json.loads(resp.text or "")
+    except ValueError:
+        return
+    message = payload.get("error") if isinstance(payload, dict) else None
+    if isinstance(message, str) and message.strip().lower() in ("无效的 api key", "invalid api key"):
+        raise GenericApiInvalidKeyError("通用 API 取码失败: HTTP 403 无效的 API Key")
 
 
 def _redact_proxy_url(proxy_url: str) -> str:
@@ -144,6 +162,7 @@ def _fetch_public_inbox_page_otp(
         timeout=20,
         verify=False,
     )
+    _raise_for_invalid_api_key(resp)
     if resp.status_code != 200:
         logger.debug("[GenericAPI] public inbox 页面 API HTTP %s: %s", resp.status_code, (resp.text or "")[:160])
         return None
@@ -157,7 +176,7 @@ def _fetch_public_inbox_page_otp(
     if not isinstance(data, dict):
         return None
     mailbox = data.get("mailbox") or {}
-    actual_email = str(mailbox.get("address") if isinstance(mailbox, dict) else mailbox or "").strip()
+    actual_email = str((mailbox.get("address") if isinstance(mailbox, dict) else mailbox) or "").strip()
     if actual_email and actual_email.lower() != email.lower():
         raise GenericApiMailError(
             f"公开收件链接邮箱不匹配: expected={email}, actual={actual_email}"
@@ -197,6 +216,7 @@ def _fetch_public_inbox_page_otp(
                     timeout=20,
                     verify=False,
                 )
+                _raise_for_invalid_api_key(detail_resp)
                 if detail_resp.status_code == 200:
                     detail = detail_resp.json()
                     detail_text = "\n".join([
@@ -206,6 +226,8 @@ def _fetch_public_inbox_page_otp(
                         str(detail.get("htmlBody") or ""),
                     ])
                     code = _extract_yangyang_openai_code(subject, detail_text)
+            except GenericApiInvalidKeyError:
+                raise
             except Exception as exc:
                 logger.debug("[GenericAPI] public inbox 邮件详情读取失败: %s: %s", type(exc).__name__, exc)
         if code:
@@ -489,6 +511,7 @@ def _fetch_yangyang_otp(
     for _ in range(5):
         url = api_url if not cursor else f"{api_url}?cursor={quote(str(cursor), safe='')}"
         resp = session.get(url, headers={**headers, "Accept": "application/json"}, timeout=20, verify=False)
+        _raise_for_invalid_api_key(resp)
         if resp.status_code != 200:
             if resp.status_code == 404:
                 # 兼容 mail.ai1998.xyz 这类同样是 /messages/{token}/{email}，
@@ -527,9 +550,12 @@ def _fetch_yangyang_otp(
         detail_url = f"{origin}/message/{quote(str(msg_id), safe='')}/{token_q}/{email_q}"
         try:
             detail_resp = session.get(detail_url, headers={**headers, "Accept": "application/json"}, timeout=20, verify=False)
+            _raise_for_invalid_api_key(detail_resp)
             if detail_resp.status_code != 200:
                 continue
             detail = detail_resp.json()
+        except GenericApiInvalidKeyError:
+            raise
         except Exception as exc:
             logger.debug(f"[GenericAPI] yangyang 邮件详情读取失败: {type(exc).__name__}: {exc}")
             continue
@@ -583,10 +609,13 @@ def _fetch_inline_messages_page_otp(
             timeout=20,
             verify=False,
         )
+        _raise_for_invalid_api_key(resp)
         if resp.status_code != 200:
             logger.debug("[GenericAPI] inline messages 页面 HTTP %s: %s", resp.status_code, (resp.text or "")[:160])
             return None
         html = resp.text or ""
+    except GenericApiInvalidKeyError:
+        raise
     except Exception as exc:
         logger.debug("[GenericAPI] inline messages 页面读取失败: %s: %s", type(exc).__name__, exc)
         return None
@@ -717,22 +746,23 @@ def _fetch_poll_payload(
     public_inbox_api_url: str | None,
 ):
     """执行单次取码请求，网络路由由调用方指定。"""
-    session = _new_http_session(proxy_url)
-    yy_result = (
-        _fetch_yangyang_otp(session, poll_url, headers, after_ts=after_ts)
-        if is_yangyang else None
-    )
-    public_result = (
-        _fetch_public_inbox_page_otp(
-            session, poll_url, email, headers, after_ts=after_ts,
+    with closing(_new_http_session(proxy_url)) as session:
+        yy_result = (
+            _fetch_yangyang_otp(session, poll_url, headers, after_ts=after_ts)
+            if is_yangyang else None
         )
-        if public_inbox_api_url else None
-    )
-    page_result = yy_result or public_result
-    if page_result or is_yangyang or public_inbox_api_url:
-        return page_result, yy_result, None, ""
-    resp = session.get(poll_url, headers=headers, timeout=20, verify=False)
-    return None, None, resp, resp.text or ""
+        public_result = (
+            _fetch_public_inbox_page_otp(
+                session, poll_url, email, headers, after_ts=after_ts,
+            )
+            if public_inbox_api_url else None
+        )
+        page_result = yy_result or public_result
+        if page_result or is_yangyang or public_inbox_api_url:
+            return page_result, yy_result, None, ""
+        resp = session.get(poll_url, headers=headers, timeout=20, verify=False)
+        _raise_for_invalid_api_key(resp)
+        return None, None, resp, resp.text or ""
 
 
 def fetch_latest_otp(
@@ -949,6 +979,8 @@ def fetch_latest_otp(
                             last_error = f"HTTP 200 但未提取到 6 位验证码，响应预览: {text[:160]}"
             else:
                 last_error = f"HTTP {resp.status_code}: {text[:160]}"
+        except GenericApiInvalidKeyError:
+            raise
         except Exception as exc:
             last_error = f"{type(exc).__name__}: {exc}"
 

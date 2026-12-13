@@ -101,6 +101,27 @@ const flush=()=>new Promise(resolve=>setImmediate(resolve));
   const invalid=harness();invalid.input.files[0].text=async()=>JSON.stringify({accounts:[null,{credentials:{email:12}},{credentials:{email:'user@example.test',refresh_token:'TOKEN_MUST_NOT_UPLOAD'}}]});
   await invalid.context.exportAccountsFromSubJson(invalid.input);
   assert.deepEqual(invalid.requests[0].body,{accounts:[{credentials:{email:null}},{credentials:{email:null}},{credentials:{email:'user@example.test'}}]});
+  const counts=harness();
+  counts.setReply({input_count:638,unique_count:623,
+    lines:Array.from({length:623},(_,i)=>`u${i}@example.test----pw----totp`),missing:[],invalid:[],
+    incomplete:Array.from({length:6},(_,i)=>({email:`u${i}@example.test`,fields:['2FA']})),
+    duplicate_count:15,duplicates:Array.from({length:15},(_,i)=>({email:`u${i}@example.test`,index:624+i,first_index:1+i}))});
+  await counts.context.exportAccountsFromSubJson(counts.input);
+  assert.equal(counts.element('inputCount').textContent,'638');
+  assert.equal(counts.element('matchedCount').textContent,'623');
+  assert.equal(counts.element('duplicateCount').textContent,'15');
+  assert.equal(counts.element('incompleteCount').textContent,'6');
+  assert.equal(counts.element('duplicateDetails').hidden,false);
+  assert(counts.element('duplicateList').textContent.includes('JSON 第 624 项重复，首次出现在第 1 项'));
+  assert(counts.element('duplicateList').textContent.includes('JSON 第 638 项重复，首次出现在第 15 项'));
+  assert(counts.element('resultHint').textContent.includes('原始 638 项 = 导出 623 个'));
+  assert(counts.element('resultHint').textContent.includes('已包含在导出数量内'));
+  assert(counts.element('exportStatus').textContent.includes('已合并 15 项重复邮箱'));
+  assert.equal((await counts.blobs[0].text()).trim().split('\n').length,623);
+  counts.setReply({lines:[],missing:['absent@example.test'],invalid:[],incomplete:[]});
+  await counts.context.exportAccountsFromSubJson(counts.input);
+  assert.equal(counts.element('duplicateDetails').hidden,true);
+  assert.equal(counts.element('duplicateList').textContent,'');
   if(process.argv[2]) {
     const bytes=fs.readFileSync(process.argv[2]);const sample=JSON.parse(bytes.toString('utf8'));
     const actual=harness();actual.input.files[0].size=bytes.length;actual.input.files[0].text=async()=>bytes.toString('utf8');

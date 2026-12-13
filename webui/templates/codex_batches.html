@@ -4,7 +4,14 @@
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Codex 批次补跑</title>
 <style>
-*{box-sizing:border-box}body{margin:0;background:#f5f7fb;color:#172033;font:14px/1.7 system-ui,sans-serif}main{max-width:1060px;margin:32px auto;padding:0 20px}header,.bar{display:flex;gap:16px;justify-content:space-between;align-items:center;flex-wrap:wrap}section{margin:20px 0;padding:24px;background:white;border:1px solid #e2e8f0;border-radius:12px}h1,h2{margin:0}h2{font-size:18px}p,.hint{color:#64748b}label{display:block;margin:12px 0}input[type=number],select{padding:8px;border:1px solid #cbd5e1;border-radius:6px;font:inherit;max-width:100%}button,.download{padding:8px 16px;border:0;border-radius:6px;background:#2563eb;color:#fff;font:inherit;cursor:pointer;text-decoration:none}button:disabled{opacity:.45;cursor:not-allowed}a{color:#2563eb}#stop{background:#b91c1c}.fields{display:flex;gap:30px;flex-wrap:wrap}#message{white-space:pre-wrap;overflow-wrap:anywhere}#progress{font-weight:600}.table{overflow:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #e2e8f0;padding:10px;white-space:nowrap}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #93c5fd;outline-offset:2px}[hidden]{display:none!important}
+*{box-sizing:border-box}body{margin:0;background:#f5f7fb;color:#172033;font:14px/1.7 system-ui,sans-serif}main{max-width:1060px;margin:32px auto;padding:0 20px}header,.bar{display:flex;gap:16px;justify-content:space-between;align-items:center;flex-wrap:wrap}section{margin:20px 0;padding:24px;background:white;border:1px solid #e2e8f0;border-radius:12px}h1,h2{margin:0}h2{font-size:18px}p,.hint{color:#64748b}label{display:block;margin:12px 0}input[type=number],input[type=date],select{padding:8px;border:1px solid #cbd5e1;border-radius:6px;font:inherit;max-width:100%}button,.download{padding:8px 16px;border:0;border-radius:6px;background:#2563eb;color:#fff;font:inherit;cursor:pointer;text-decoration:none}button:disabled{opacity:.45;cursor:not-allowed}a{color:#2563eb}#stop{background:#b91c1c}.fields{display:flex;gap:30px;flex-wrap:wrap}#message{white-space:pre-wrap;overflow-wrap:anywhere}#progress{font-weight:600}.table{overflow:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #e2e8f0;padding:10px;white-space:nowrap}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #93c5fd;outline-offset:2px}[hidden]{display:none!important}
+
+.date-range{position:relative;gap:16px}.date-field{min-width:0}.date-field label{margin-bottom:4px}.date-input{display:flex;max-width:240px;border:1px solid #cbd5e1;border-radius:6px;overflow:hidden}
+.date-input input{width:180px;min-width:0;border:0;padding:9px 12px;font:inherit;background:white;cursor:pointer}.date-input button{border-radius:0;background:#eff6ff;color:#2563eb;padding:8px 12px}.date-input svg{display:block;width:20px;height:20px;fill:none;stroke:currentColor;stroke-width:1.7}
+.calendar{position:absolute;left:0;top:100%;z-index:30;width:320px;max-width:calc(100vw - 90px);padding:14px;background:#fff;border:1px solid #cbd5e1;border-radius:10px;box-shadow:0 12px 32px #17203326}
+.calendar-heading{font-weight:600;margin-bottom:8px}.calendar-controls{display:flex;align-items:center;justify-content:space-between;gap:4px}.calendar-controls input{width:76px;min-width:0}.calendar-controls select{width:76px;padding:6px 2px}.calendar-controls button{padding:6px;background:#f1f5f9;color:#334155}
+.calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px;margin-top:10px;text-align:center}.calendar-grid .weekday{font-size:12px;color:#64748b}.calendar-grid button{padding:6px 0;font-size:13px;font-weight:400;background:#f8fafc;color:#334155}.calendar-grid button[aria-current=date]{box-shadow:inset 0 0 0 1px #60a5fa}.calendar-grid button[aria-pressed=true]{background:#2563eb;color:white}
+.calendar-actions{display:flex;justify-content:space-between;gap:6px;margin-top:12px}.calendar-actions button{padding:5px 8px;font-size:13px}
 </style>
 </head>
 <body><main>
@@ -13,9 +20,20 @@
 <form id="form">
 <h2>新建目标批次</h2>
 <div class="fields"><label>目标成功数 <input id="target" type="number" min="1" max="100000" value="10" required></label><label>并发数 <input id="workers" type="number" min="1" max="16" value="3" required></label></div>
+<div class="fields date-range" id="dateRange">
+  <div class="date-field"><label for="dateFrom">账号创建开始日期</label><div class="date-input"><input id="dateFrom" type="text" readonly placeholder="点击日历选择" aria-describedby="dateHint" aria-haspopup="dialog" aria-controls="batchCalendar" aria-expanded="false" data-calendar-target="dateFrom"><button type="button" data-calendar-target="dateFrom" aria-label="选择账号创建开始日期" aria-haspopup="dialog" aria-controls="batchCalendar" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 11h18"/></svg></button></div></div>
+  <div class="date-field"><label for="dateTo">账号创建结束日期</label><div class="date-input"><input id="dateTo" type="text" readonly placeholder="点击日历选择" aria-describedby="dateHint" aria-haspopup="dialog" aria-controls="batchCalendar" aria-expanded="false" data-calendar-target="dateTo"><button type="button" data-calendar-target="dateTo" aria-label="选择账号创建结束日期" aria-haspopup="dialog" aria-controls="batchCalendar" aria-expanded="false"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="2"/><path d="M16 3v4M8 3v4M3 11h18"/></svg></button></div></div>
+  <div id="batchCalendar" class="calendar" role="dialog" aria-labelledby="calendarTitle" hidden>
+    <div id="calendarTitle" class="calendar-heading">选择日期</div>
+    <div class="calendar-controls"><button id="calendarPrevious" type="button" aria-label="上个月">‹</button><input id="calendarYear" type="number" min="1" max="9999" aria-label="年份"><select id="calendarMonth" aria-label="月份"></select><button id="calendarNext" type="button" aria-label="下个月">›</button></div>
+    <div id="calendarDays" class="calendar-grid"></div>
+    <div class="calendar-actions"><button id="calendarToday" type="button">今天</button><button id="calendarClear" type="button">清空</button><button id="calendarClose" type="button">关闭</button></div>
+  </div>
+</div>
+<p id="dateHint" class="hint">按本地账号记录的创建日期筛选，包含起止当天；可只填一边，留空不限制。指定范围时不选创建时间缺失的账号。</p>
 <label><input id="free" type="checkbox"> 仅 free 不可试用套餐账号（已查套且无任何套餐优惠）</label>
 <label><input id="never" type="checkbox"> 仅从未成功授权 Codex 的账号（含注册阶段成功记录）</label>
-<p>不勾选则不限制相应资格。自动排除归档、废号、注册未完成和正在补跑的账号；每个邮箱每批最多尝试一次，失败后继续换号，直到成功达标或可用账号耗尽。</p>
+<p>不勾选则不限制相应资格。自动排除归档、废号、注册未完成、已标记会话失效和正在补跑的账号；每个邮箱每批最多尝试一次，失败后继续换号，直到成功达标或可用账号耗尽。</p>
 <button id="start" type="submit">开始批次补跑</button>
 </form>
 <p id="message" role="status" aria-live="polite">正在读取批次记录…</p>
@@ -31,6 +49,15 @@
 <div class="table"><table><thead><tr><th>邮箱</th><th>结果</th><th>开始时间</th><th>结束时间</th></tr></thead><tbody id="rows"></tbody></table></div>
 <div class="bar"><button id="previous" type="button" disabled>上一页</button><span id="page">第 1 页 · 每页 100 条</span><button id="next" type="button" disabled>下一页</button></div>
 </section>
+<section>
+<details id="exclusionsPanel"><summary>账号排除记录（登录会话失效 invalid_state）</summary>
+<p class="hint">标记账号不再参与目标批次或账号页批量补跑。清除标记只恢复批次资格，不代表登录问题已解决；再次遇到同一错误仍会重新标记。已有历史错误不会被清除。</p>
+<div class="bar"><button type="button" id="exclusionsRefresh">刷新记录</button><button type="button" id="exclusionsClear" disabled>清除所选标记</button></div>
+<p id="exclusionsMessage" role="status" aria-live="polite"></p>
+<div class="table"><table><thead><tr><th><input type="checkbox" id="exclusionsAll" aria-label="选择当前页全部排除账号"></th><th>邮箱</th><th>标记时间</th><th>原因</th></tr></thead><tbody id="exclusionsRows"></tbody></table></div>
+<div class="bar"><button type="button" id="exclusionsPrevious" disabled>上一页</button><span id="exclusionsPage"></span><button type="button" id="exclusionsNext" disabled>下一页</button></div>
+</details>
+</section>
 </main>
 <script>
 const $=id=>document.getElementById(id);
@@ -42,6 +69,74 @@ async function api(url,options={}){
   catch(e){if(e.name==='AbortError')throw new Error('请求超时，请刷新查看批次状态，勿重复启动');throw e;}
   finally{clearTimeout(timeout);}
 }
+// 日期使用可见日历选择，不依赖浏览器是否展示原生日历控件。
+let calendarTarget='', calendarYear=0, calendarMonth=0;
+const calendarDate=(year,month,day)=>`${String(year).padStart(4,'0')}-${String(month).padStart(2,'0')}-${String(day).padStart(2,'0')}`;
+for(let month=1;month<=12;month++){const option=document.createElement('option');option.value=month;option.textContent=month+'月';$('calendarMonth').appendChild(option);}
+function closeCalendar(focus=false){
+  $('batchCalendar').hidden=true;
+  document.querySelectorAll('[data-calendar-target]').forEach(el=>el.setAttribute('aria-expanded','false'));
+  if(focus&&calendarTarget)$(calendarTarget).focus();
+}
+function renderCalendar(){
+  $('calendarYear').value=calendarYear;$('calendarMonth').value=calendarMonth;
+  $('calendarPrevious').disabled=calendarYear===1&&calendarMonth===1;
+  $('calendarNext').disabled=calendarYear===9999&&calendarMonth===12;
+  const grid=$('calendarDays');grid.replaceChildren();
+  for(const text of ['一','二','三','四','五','六','日']){const span=document.createElement('span');span.className='weekday';span.textContent=text;grid.appendChild(span);}
+  const first=new Date(0);first.setUTCFullYear(calendarYear,calendarMonth-1,1);first.setUTCHours(0,0,0,0);
+  const last=new Date(first);last.setUTCMonth(calendarMonth);last.setUTCDate(0);
+  for(let blank=0;blank<(first.getUTCDay()+6)%7;blank++)grid.appendChild(document.createElement('span'));
+  const now=new Date(), today=calendarDate(now.getFullYear(),now.getMonth()+1,now.getDate());
+  for(let day=1;day<=last.getUTCDate();day++){
+    const value=calendarDate(calendarYear,calendarMonth,day),button=document.createElement('button');
+    button.type='button';button.textContent=day;button.dataset.calendarDate=value;button.setAttribute('aria-label',value);
+    button.setAttribute('aria-pressed',String($(calendarTarget).value===value));
+    if(value===today)button.setAttribute('aria-current','date');grid.appendChild(button);
+  }
+}
+function openCalendar(target){
+  if(calendarTarget===target&&!$('batchCalendar').hidden){closeCalendar();return;}
+  calendarTarget=target;
+  const selected=$(target).value,now=new Date();
+  [calendarYear,calendarMonth]=selected?selected.split('-').slice(0,2).map(Number):[now.getFullYear(),now.getMonth()+1];
+  $('calendarTitle').textContent=target==='dateFrom'?'选择账号创建开始日期':'选择账号创建结束日期';
+  renderCalendar();$('batchCalendar').hidden=false;
+  document.querySelectorAll('[data-calendar-target]').forEach(el=>el.setAttribute('aria-expanded',String(el.dataset.calendarTarget===target)));
+  const selectedDay=$('calendarDays').querySelector('[aria-pressed=true]')||$('calendarDays').querySelector('button');selectedDay.focus();
+}
+function selectCalendarDate(value){
+  if(!calendarTarget)return;const input=$(calendarTarget);input.value=value;
+  input.dispatchEvent(new Event('input',{bubbles:true}));input.dispatchEvent(new Event('change',{bubbles:true}));closeCalendar(true);
+}
+$('dateRange').addEventListener('click',event=>{
+  const trigger=event.target.closest('[data-calendar-target]'),day=event.target.closest('[data-calendar-date]');
+  if(trigger)openCalendar(trigger.dataset.calendarTarget);else if(day)selectCalendarDate(day.dataset.calendarDate);
+});
+$('dateRange').addEventListener('keydown',event=>{
+  if(event.key==='Enter'&&event.target===$('calendarYear')){event.preventDefault();$('calendarYear').dispatchEvent(new Event('change'));return;}
+  if(event.target.matches('input[data-calendar-target]')&&['Enter',' ','ArrowDown'].includes(event.key)){event.preventDefault();openCalendar(event.target.dataset.calendarTarget);}
+});
+for(const [id,step] of [['calendarPrevious',-1],['calendarNext',1]])$(id).addEventListener('click',()=>{
+  calendarMonth+=step;if(calendarMonth<1){calendarMonth=12;calendarYear--;}if(calendarMonth>12){calendarMonth=1;calendarYear++;}renderCalendar();
+});
+function applyCalendarYear(restoreInvalid=false){
+  const value=Number($('calendarYear').value);
+  if(Number.isInteger(value)&&value>=1&&value<=9999){
+    if(value!==calendarYear){calendarYear=value;renderCalendar();}
+  }else if(restoreInvalid)$('calendarYear').value=calendarYear;
+}
+// 输入时即更新日期格，避免失焦时重绘移除正要点击的日期按钮。
+$('calendarYear').addEventListener('input',()=>applyCalendarYear());
+$('calendarYear').addEventListener('change',()=>applyCalendarYear(true));
+$('calendarMonth').addEventListener('change',()=>{const value=Number($('calendarMonth').value);if(value!==calendarMonth){calendarMonth=value;renderCalendar();}});
+$('calendarToday').addEventListener('click',()=>{const now=new Date();selectCalendarDate(calendarDate(now.getFullYear(),now.getMonth()+1,now.getDate()));});
+$('calendarClear').addEventListener('click',()=>selectCalendarDate(''));
+$('calendarClose').addEventListener('click',()=>closeCalendar(true));
+document.addEventListener('click',event=>{if(!$('dateRange').contains(event.target))closeCalendar();});
+document.addEventListener('focusin',event=>{if(!$('dateRange').contains(event.target))closeCalendar();});
+document.addEventListener('keydown',event=>{if(event.key==='Escape'&&!$('batchCalendar').hidden){event.preventDefault();closeCalendar(true);}});
+
 function resetPage(){cursor=0;cursors=[];nextCursor=0;}
 function cancelDeletion(){deleteTarget='';$('deleteConfirmation').hidden=true;}
 function clearDetail(){
@@ -51,7 +146,7 @@ function clearDetail(){
 }
 function render(batch){
   $('progress').textContent=`批次 #${batch.id} · ${labels[batch.status]||batch.status} · 成功 ${batch.success_count}/${batch.target} · 失败/停止 ${batch.failed_count} · 在途 ${batch.running_count} · 已尝试 ${batch.attempted_count}`;
-  $('reason').textContent=`并发 ${batch.workers}；${batch.free_no_trial?'仅 free 不可试用':'不限套餐'}；${batch.never_succeeded?'从未成功':'不限历史成功'}。${batch.reason||''}`;
+  $('reason').textContent=`并发 ${batch.workers}；${batch.free_no_trial?'仅 free 不可试用':'不限套餐'}；${batch.never_succeeded?'从未成功':'不限历史成功'}；账号创建日期：${batch.date_from||'不限'} 至 ${batch.date_to||'不限'}。${batch.reason||''}`;
   $('stop').disabled=!['running','stopping'].includes(batch.status)||batch.status==='stopping';
   $('delete').disabled=deleting||['running','stopping'].includes(batch.status);
   if(deleteTarget!==String(batch.id)||['running','stopping'].includes(batch.status))cancelDeletion();
@@ -101,8 +196,11 @@ async function refresh(){
   finally{refreshing=false;if(!disposed){clearTimeout(timer);timer=setTimeout(refresh,refreshQueued?0:2000);}}
 }
 $('form').addEventListener('submit',async e=>{
-  e.preventDefault();if(submitting)return;viewRevision++;submitting=true;$('start').disabled=true;
-  try{const batch=await api('/api/codex/batches',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:Number($('target').value),workers:Number($('workers').value),free_no_trial:$('free').checked,never_succeeded:$('never').checked})});selected=String(batch.id);historyPage=1;resetPage();await refresh();}
+  e.preventDefault();if(submitting)return;
+  const dateFrom=$('dateFrom').value, dateTo=$('dateTo').value;
+  if(dateFrom&&dateTo&&dateFrom>dateTo){$('message').textContent='账号创建开始日期不能晚于结束日期';return;}
+  viewRevision++;submitting=true;$('start').disabled=true;
+  try{const batch=await api('/api/codex/batches',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:Number($('target').value),workers:Number($('workers').value),free_no_trial:$('free').checked,never_succeeded:$('never').checked,date_from:dateFrom||null,date_to:dateTo||null})});selected=String(batch.id);historyPage=1;resetPage();await refresh();}
   catch(error){$('message').textContent='启动失败：'+error.message;}
   finally{submitting=false;}
 });
@@ -132,6 +230,61 @@ $('historyNext').addEventListener('click',()=>{if(historyPage<historyPages){view
 $('history').addEventListener('change',()=>{viewRevision++;selected=$('history').value;clearDetail();refresh();});
 $('next').addEventListener('click',()=>{if(nextCursor){viewRevision++;cursors.push(cursor);cursor=nextCursor;refresh();}});
 $('previous').addEventListener('click',()=>{if(cursors.length){viewRevision++;cursor=cursors.pop();refresh();}});
+// 排除名单仅在展开/手动刷新时读取，不增加批次轮询负担。
+let exclusionPage=1, exclusionPages=1, exclusionBusy=false;
+function exclusionControls(){
+  const boxes=[...$('exclusionsRows').querySelectorAll('input[type=checkbox]')];
+  const checked=boxes.filter(b=>b.checked).length;
+  $('exclusionsClear').disabled=exclusionBusy||!checked;
+  $('exclusionsRefresh').disabled=exclusionBusy;
+  $('exclusionsPrevious').disabled=exclusionBusy||exclusionPage<=1;
+  $('exclusionsNext').disabled=exclusionBusy||exclusionPage>=exclusionPages;
+  $('exclusionsAll').disabled=exclusionBusy||!boxes.length;
+  $('exclusionsAll').checked=!!boxes.length&&checked===boxes.length;
+  $('exclusionsAll').indeterminate=checked>0&&checked<boxes.length;
+  boxes.forEach(b=>b.disabled=exclusionBusy);
+}
+async function loadExclusions(requestedPage=exclusionPage){
+  if(exclusionBusy||disposed)return false;
+  exclusionBusy=true;exclusionControls();
+  try{
+    const data=await api(`/api/codex/batch-exclusions?page=${requestedPage}&limit=50`);
+    if(disposed)return false;
+    exclusionPage=data.page;exclusionPages=data.pages;
+    $('exclusionsRows').replaceChildren();
+    for(const row of data.accounts){
+      const tr=document.createElement('tr'),td=document.createElement('td'),box=document.createElement('input');
+      box.type='checkbox';box.value=String(row.id);box.setAttribute('aria-label',`选择 ${row.email}`);
+      box.addEventListener('change',exclusionControls);td.appendChild(box);tr.appendChild(td);
+      for(const text of [row.email,row.marked_at||'—',row.reason||'—']){const cell=document.createElement('td');cell.textContent=text;tr.appendChild(cell);}
+      $('exclusionsRows').appendChild(tr);
+    }
+    $('exclusionsPage').textContent=`第 ${exclusionPage}/${exclusionPages} 页 · 共 ${data.total} 个已排除账号`;
+    $('exclusionsMessage').textContent='勾选账号后可单个或批量清除标记。';
+    return true;
+  }catch(e){if(!disposed)$('exclusionsMessage').textContent='读取失败：'+e.message;return false;}
+  finally{exclusionBusy=false;exclusionControls();}
+}
+$('exclusionsPanel').addEventListener('toggle',()=>{if($('exclusionsPanel').open)loadExclusions();});
+$('exclusionsRefresh').addEventListener('click',()=>loadExclusions());
+$('exclusionsAll').addEventListener('change',()=>{
+  $('exclusionsRows').querySelectorAll('input').forEach(b=>b.checked=$('exclusionsAll').checked);exclusionControls();
+});
+$('exclusionsPrevious').addEventListener('click',()=>{if(!exclusionBusy&&exclusionPage>1)loadExclusions(exclusionPage-1);});
+$('exclusionsNext').addEventListener('click',()=>{if(!exclusionBusy&&exclusionPage<exclusionPages)loadExclusions(exclusionPage+1);});
+$('exclusionsClear').addEventListener('click',async()=>{
+  if(exclusionBusy)return;
+  const ids=[...$('exclusionsRows').querySelectorAll('input:checked')].map(b=>Number(b.value));
+  if(!ids.length)return;
+  exclusionBusy=true;exclusionControls();
+  try{
+    const result=await api('/api/codex/batch-exclusions/clear',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({account_ids:ids})});
+    $('exclusionsRows').querySelectorAll('input:checked').forEach(b=>b.checked=false);
+    exclusionBusy=false;const refreshed=await loadExclusions();
+    if(!disposed)$('exclusionsMessage').textContent=`已清除 ${result.cleared} 个账号的排除标记。`+(refreshed?'':'列表刷新失败，请点击“刷新记录”核对当前状态。');
+  }catch(e){if(!disposed)$('exclusionsMessage').textContent='清除失败：'+e.message;}
+  finally{exclusionBusy=false;exclusionControls();}
+});
 window.addEventListener('pagehide',()=>{disposed=true;viewRevision++;clearTimeout(timer);});
 window.addEventListener('pageshow',event=>{if(event.persisted){disposed=false;refresh();}});
 refresh();

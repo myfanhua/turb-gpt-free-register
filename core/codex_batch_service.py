@@ -5,6 +5,7 @@ import logging
 import threading
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import closing
+from datetime import date, timedelta
 
 from core import codex_retry_service as retry, db
 from core.inspection_lease import acquire_inspection_lease
@@ -133,13 +134,32 @@ def _finish(batch_id, status, reason):
 
 def _eligibility(options):
     where, params = db._account_filter_sql('free_no_trial' if options['free_no_trial'] else None)
+    password_where, password_params = db._account_filter_sql(codex_filter='password_registered')
+    # 先在数据库排除未完成注册的账号；缺少阶段字段仍可补跑。
+    where.append('NOT COALESCE((' + ' AND '.join(password_where) + '), 0)')
+    params.extend(password_params)
     where += ["archived=0", "trim(email)<>''",
+              "COALESCE(json_extract(payload,'$.codex_batch_excluded'),0)=0",
               "COALESCE(lower(json_extract(payload,'$.codex_status')),'') <>'deactivated'",
               "COALESCE(lower(json_extract(payload,'$.live_check_status')),'')<>'deactivated'"]
     if options['never_succeeded']:
         where += ["COALESCE(json_extract(payload,'$.codex_ever_succeeded'),0)=0",
                   "COALESCE(lower(json_extract(payload,'$.codex_status')),'')<>'success'",
                   "NOT EXISTS (SELECT 1 FROM codex_accounts c WHERE c.email=accounts.email COLLATE NOCASE)"]
+    date_from, date_to = options.get('date_from'), options.get('date_to')
+    if date_from or date_to:
+        where.append("created_at<>''")
+    if date_from:
+        where.append("created_at>=?")
+        params.append(date_from)
+    if date_to:
+        if date_to == date.max.isoformat():
+            where.append("created_at<=?")
+            params.append(date_to + "T23:59:59.999999")
+        else:
+            # 结束日期包含整天，半开区间兼容秒/微秒及 T/空格分隔的本地时间。
+            where.append("created_at<?")
+            params.append((date.fromisoformat(date_to) + timedelta(days=1)).isoformat())
     return where, params
 
 
@@ -154,9 +174,7 @@ def _candidates(options):
             return
         for row in rows:
             last = row['id']
-            account = json.loads(row['payload'])
-            if not db._matches_codex_status_filter(account, 'password_registered'):
-                yield account
+            yield json.loads(row['payload'])
 
 
 def _claim(batch, account):
@@ -168,7 +186,7 @@ def _claim(batch, account):
             return False
         fresh = conn.execute('SELECT payload FROM accounts WHERE id=? AND ' + ' AND '.join(where),
                              [account['id'], *params]).fetchone()
-        if fresh is None or db._matches_codex_status_filter(json.loads(fresh[0]), 'password_registered'):
+        if fresh is None:
             return False
         if str(json.loads(fresh[0]).get('email') or '').lower() != account['email'].lower():
             return False
@@ -281,6 +299,23 @@ def start(options):
     for key in ('free_no_trial', 'never_succeeded'):
         if type(options.get(key, False)) is not bool:
             raise ValueError('资格选项必须为布尔值')
+    dates = {}
+    for key in ('date_from', 'date_to'):
+        value = options.get(key)
+        if value is None or value == '':
+            dates[key] = None
+            continue
+        if not isinstance(value, str) or len(value) != 10:
+            raise ValueError('账号创建日期必须为 YYYY-MM-DD')
+        try:
+            parsed = date.fromisoformat(value)
+            if parsed.isoformat() != value:
+                raise ValueError()
+        except ValueError:
+            raise ValueError('账号创建日期必须为有效的 YYYY-MM-DD') from None
+        dates[key] = value
+    if dates['date_from'] and dates['date_to'] and dates['date_from'] > dates['date_to']:
+        raise ValueError('账号创建开始日期不能晚于结束日期')
     ensure_schema()
     lease = acquire_inspection_lease('codex-batch')
     if lease is None:
@@ -289,9 +324,9 @@ def start(options):
     try:
         _recover()
         with closing(_connect()) as conn, conn:
-            batch_id = conn.execute("INSERT INTO codex_batches(status,target,workers,free_no_trial,never_succeeded,created_at) "
-                                    "VALUES('running',?,?,?,?,?)", (target, workers, options.get('free_no_trial', False),
-                                                                  options.get('never_succeeded', False), db._now())).lastrowid
+            batch_id = conn.execute("INSERT INTO codex_batches(status,target,workers,free_no_trial,never_succeeded,date_from,date_to,created_at) "
+                                    "VALUES('running',?,?,?,?,?,?,?)", (target, workers, options.get('free_no_trial', False),
+                                                                  options.get('never_succeeded', False), dates['date_from'], dates['date_to'], db._now())).lastrowid
         batch = get_batch(batch_id)
         threading.Thread(target=_run, args=(batch, lease), daemon=True, name=f'codex-batch-dispatch-{batch_id}').start()
         return batch

@@ -217,7 +217,7 @@ def _apply_registration_email_disposition(result) -> bool:
         try:
             from core.email_provider import release_email
             release_email(result.get("email") or "", status="disabled",
-                          note="user/register 返回 HTTP 400 invalid_auth_step，自动停用", context=plan)
+                          note=plan.get("note") or "user/register 返回 HTTP 400 invalid_auth_step，自动停用", context=plan)
             plan["applied"] = True
         except Exception:
             logger.exception("[Service] 邮箱停用重试失败，保留隔离，不恢复 available")

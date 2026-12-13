@@ -39,7 +39,7 @@
     .status[data-state="warning"] { color: #92400e; background: #fffbeb; }
     .status[data-state="error"] { color: #b91c1c; background: #fef2f2; }
     #exportResults { margin-top: 20px; }
-    .stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin: 20px 0; }
+    .stats { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; margin: 20px 0; }
     .stat { padding: 14px; border-radius: 9px; background: #f8fafc; border: 1px solid #edf1f7; }
     .stat strong { display: block; font-size: 26px; line-height: 1.3; }
     .stat span { display: block; color: #64748b; font-size: 12px; margin-top: 5px; }
@@ -82,8 +82,10 @@
   <section id="exportResults" aria-labelledby="resultTitle" hidden>
     <div class="result-heading"><h2 id="resultTitle">匹配结果</h2><button type="button" id="downloadExportButton" onclick="downloadExport()" disabled>下载 TXT</button></div>
     <div class="stats">
+      <div class="stat"><strong id="inputCount">0</strong><span>JSON 原始条目</span></div>
       <div class="stat good"><strong id="matchedCount">0</strong><span>可导出账号</span></div>
       <div class="stat warn"><strong id="missingCount">0</strong><span>本地未找到</span></div>
+      <div class="stat"><strong id="duplicateCount">0</strong><span>重复邮箱条目（已合并）</span></div>
       <div class="stat"><strong id="incompleteCount">0</strong><span>字段不完整</span></div>
       <div class="stat"><strong id="invalidCount">0</strong><span>无效条目</span></div>
     </div>
@@ -91,6 +93,7 @@
     <details id="missingDetails" hidden><summary>本地未找到的账号</summary><pre id="missingList"></pre></details>
     <details id="incompleteDetails" hidden><summary>缺失字段明细</summary><pre id="incompleteList"></pre></details>
     <details id="invalidDetails" hidden><summary>无效 JSON 条目</summary><pre id="invalidList"></pre></details>
+    <details id="duplicateDetails" hidden><summary>重复邮箱明细（TXT 每个邮箱仅一行）</summary><pre id="duplicateList"></pre></details>
   </section>
 </main>
 <script>
@@ -120,18 +123,24 @@ function resetExportResult() {
 function renderExportResult(result, filename) {
   const lines = result.lines || [], missing = result.missing || [];
   const invalid = result.invalid || [], incomplete = result.incomplete || [];
+  const duplicates = result.duplicates || [];
+  const inputCount = result.input_count ?? (lines.length + missing.length + invalid.length + duplicates.length);
   currentExport = lines.length ? {lines, filename} : null;
   document.getElementById('matchedCount').textContent = lines.length;
   document.getElementById('missingCount').textContent = missing.length;
   document.getElementById('incompleteCount').textContent = incomplete.length;
   document.getElementById('invalidCount').textContent = invalid.length;
+  document.getElementById('inputCount').textContent = inputCount;
+  document.getElementById('duplicateCount').textContent = duplicates.length;
   document.getElementById('downloadExportButton').disabled = !lines.length;
-  document.getElementById('resultHint').textContent = lines.length
-    ? '仅导出已匹配账号。字段不完整的账号保留空字段，请查看下方明细。'
-    : '本次未生成文件。请确认 JSON 中的邮箱已存在于当前本地账号库；此功能不会创建新账号。';
+  document.getElementById('resultHint').textContent = `原始 ${inputCount} 项 = 导出 ${lines.length} 个 + 本地未找到 ${missing.length} 个 + 重复 ${duplicates.length} 项 + 无效 ${invalid.length} 项。` + (lines.length
+    ? `字段不完整的 ${incomplete.length} 个账号已包含在导出数量内，保留空字段；不会因此少导出。`
+    : '本次未生成文件。请确认 JSON 中的邮箱已存在于当前本地账号库；此功能不会创建新账号。');
   document.getElementById('missingList').textContent = missing.join('\n');
   document.getElementById('incompleteList').textContent = incomplete.map(item => `${item.email}：缺少${item.fields.join('、')}，已保留空字段`).join('\n');
   document.getElementById('invalidList').textContent = invalid.map(index => `JSON 第 ${index} 项：缺少有效 credentials.email`).join('\n');
+  document.getElementById('duplicateList').textContent = duplicates.map(item => `${item.email}：JSON 第 ${item.index} 项重复，首次出现在第 ${item.first_index} 项`).join('\n');
+  document.getElementById('duplicateDetails').hidden = !duplicates.length;
   document.getElementById('missingDetails').hidden = !missing.length;
   document.getElementById('missingDetails').open = !!missing.length && !lines.length;
   document.getElementById('incompleteDetails').hidden = !incomplete.length;
@@ -184,8 +193,9 @@ async function exportAccountsFromSubJson(input) {
     renderExportResult(result, file.name.replace(/\.json$/i, '') + '-accounts.txt');
     if (lines.length) {
       downloadExport();
-      const hasIssues = (result.missing || []).length || (result.incomplete || []).length || (result.invalid || []).length;
-      showToast(`已匹配 ${lines.length} 个账号并发起下载。可查看下方结果，或再次下载 TXT。`, hasIssues ? 'warning' : 'success');
+      const duplicateCount = (result.duplicates || []).length;
+      const hasIssues = (result.missing || []).length || (result.incomplete || []).length || (result.invalid || []).length || duplicateCount;
+      showToast(`已匹配 ${lines.length} 个唯一邮箱并发起下载。${duplicateCount ? `已合并 ${duplicateCount} 项重复邮箱，请查看下方明细。` : '可查看下方结果，或再次下载 TXT。'}`, hasIssues ? 'warning' : 'success');
     } else {
       showToast('未匹配到可导出的本地账号，请查看下方明细。', 'warning');
     }

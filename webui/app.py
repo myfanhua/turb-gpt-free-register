@@ -425,6 +425,26 @@ def create_app(auth_code: str | None = None) -> Flask:
         response.headers["Cache-Control"] = "no-store"
         return response
 
+    @app.get("/api/codex/batch-exclusions")
+    def api_codex_batch_exclusions():
+        try:
+            page = int(request.args.get("page", 1))
+            limit = int(request.args.get("limit", 50))
+            if page < 1 or not 1 <= limit <= 100:
+                raise ValueError()
+        except (TypeError, ValueError):
+            return jsonify({"error": "page 必须为正整数，limit 必须为 1–100"}), 400
+        return jsonify(db.codex_batch_exclusions(page, limit))
+
+    @app.post("/api/codex/batch-exclusions/clear")
+    def api_codex_batch_exclusions_clear():
+        data = request.get_json(silent=True)
+        ids = data.get("account_ids") if isinstance(data, dict) else None
+        if (not isinstance(ids, list) or not 1 <= len(ids) <= 500
+                or any(type(i) is not int or i <= 0 for i in ids)):
+            return jsonify({"error": "account_ids 必须是 1–500 个正整数 ID"}), 400
+        return jsonify(ok=True, cleared=db.clear_codex_batch_exclusions(list(dict.fromkeys(ids))))
+
     @app.get("/api/codex/batches")
     def api_codex_batches():
         try:
@@ -2591,6 +2611,9 @@ def create_app(auth_code: str | None = None) -> Flask:
                 continue
             if db._matches_codex_status_filter(acc, "password_registered"):
                 skipped.append({"id": acc_id, "email": email, "reason": "注册未完成，请先继续注册"})
+                continue
+            if acc.get("codex_batch_excluded"):
+                skipped.append({"id": acc_id, "email": email, "reason": "账号已排除 Codex 批次，请先手动清除标记"})
                 continue
             if (acc.get("live_check_status") or "") == "deactivated":
                 skipped.append({"id": acc_id, "email": email, "reason": "账号已废号"})

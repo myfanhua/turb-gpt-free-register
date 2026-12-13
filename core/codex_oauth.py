@@ -873,8 +873,14 @@ def _cache_auth_session_metadata(session: BrowserSession, resp) -> None:
         logger.debug("[Codex] 缓存 Auth session 元数据失败", exc_info=True)
 
 
+class CodexInvalidSessionError(RuntimeError):
+    """认证会话失效，换手机号不能恢复。"""
+
+
 def _phone_failure_reason(text: str, status_code: int | None = None) -> str:
     low = str(text or '').lower()
+    if status_code == 409 and 'invalid_state' in low and 'your sign-in session is no longer valid' in low:
+        return 'invalid_session'
     if 'whatsapp' in low or 'whats app' in low:
         return 'whatsapp_channel'
     if any(k in low for k in (
@@ -1343,6 +1349,8 @@ def _do_phone_verification(session: BrowserSession) -> dict:
                 )
                 send_text = _response_text(send_resp)
                 send_reason = _phone_failure_reason(send_text, send_resp.status_code)
+                if send_reason == 'invalid_session':
+                    raise CodexInvalidSessionError('Your sign-in session is no longer valid. Please start over to continue. invalid_state')
                 if send_resp.status_code not in (200, 204) or send_reason:
                     # 号码无效 / 无法发送 / WhatsApp 通道 / 限流等 → 释放当前号并换号。
                     logger.warning(
@@ -1380,6 +1388,8 @@ def _do_phone_verification(session: BrowserSession) -> dict:
                 if val_resp.status_code != 200:
                     val_text = _response_text(val_resp)
                     val_reason = _phone_failure_reason(val_text, val_resp.status_code) or 'code_rejected'
+                    if val_reason == 'invalid_session':
+                        raise CodexInvalidSessionError('Your sign-in session is no longer valid. Please start over to continue. invalid_state')
                     logger.warning(
                         f"[Codex] phone-otp/validate 失败 reason={val_reason}, status={val_resp.status_code}: "
                         f"{val_text[:240]}，换号重试"
@@ -2041,6 +2051,8 @@ def run_codex_oauth(
             callback_url=callback_url,
             message=f"plan={id_claims.get('plan_type') or 'unknown'}",
         )
+    except CodexInvalidSessionError as exc:
+        return _codex_result(status="invalid_session", email=email, message=str(exc))
     except AccountUnusableError as exc:
         logger.warning(f"[Codex] 账号已废（{exc.error_code}）：{email}")
         return _codex_result(
