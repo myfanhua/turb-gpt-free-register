@@ -21,12 +21,17 @@ from urllib.parse import urlparse
 from flask import Flask, Response, jsonify, make_response, render_template, request
 import pyotp
 
-from core import account_inspection_service, codex_retry_service, db, plan_check_service, extract_link_service, codex_agent_service, live_check_service
+from core import account_inspection_service, codex_batch_service, codex_retry_service, db, plan_check_service, extract_link_service, codex_agent_service, live_check_service
 from webui.auth import init_auth, register_auth_routes
+from core.log_tail import read_log_tail
 from core import registration_service as svc
 from webui import config_editor
 
 logger = logging.getLogger(__name__)
+
+_PREPARED_DOWNLOAD_MAX_BYTES = 64 * 1024 * 1024
+_PREPARED_DOWNLOAD_MAX_ITEMS = 16
+_PREPARED_DOWNLOAD_TTL = 600
 
 _POOL_SOURCE_VALUES = frozenset(("all", "outlook", "generic_api", "imap", "cloudflare_domain"))
 
@@ -243,13 +248,7 @@ def _job_status_counts(rows: list[dict]) -> dict:
 
 
 def _read_log_tail(path, *, max_bytes: int, default_running: bool = False, running_fn=None) -> dict:
-    if not path.exists():
-        return {"ok": True, "log": "", "running": bool(default_running)}
-    size = path.stat().st_size
-    with path.open("rb") as f:
-        if size > max_bytes:
-            f.seek(size - max_bytes)
-        content = f.read().decode("utf-8", errors="replace")
+    content = read_log_tail(path, max_bytes)
     running = bool(default_running)
     if callable(running_fn):
         try:
@@ -261,22 +260,20 @@ def _read_log_tail(path, *, max_bytes: int, default_running: bool = False, runni
 def create_app(auth_code: str | None = None) -> Flask:
     app = Flask(__name__, template_folder="templates")
     _prepared_downloads: dict[str, dict] = {}
+    _prepared_download_lock = threading.Lock()
 
     @app.after_request
     def _compress_json_response(response: Response):
         """默认对 JSON API 响应启用 gzip，减少本地前端拉取大列表的传输体积。"""
         accept_encoding = (request.headers.get("Accept-Encoding") or "").lower()
-        # 默认开启 gzip：浏览器会自动带 gzip；本地脚本未带 Accept-Encoding 时也压缩。
-        # 只有客户端明确声明 identity 且没有 gzip 时，才按明文返回。
-        gzip_allowed = ("gzip" in accept_encoding) or (not accept_encoding)
-        if (
-            response.direct_passthrough
-            or response.headers.get("Content-Encoding")
-            or not gzip_allowed
-        ):
+        # 保留未声明编码时的既有行为；显式 gzip;q=0 / *;q=0 必须拒绝压缩。
+        gzip_allowed = not accept_encoding or request.accept_encodings.quality("gzip") > 0
+        if response.direct_passthrough or response.headers.get("Content-Encoding"):
             return response
-        mimetype = (response.mimetype or "").lower()
-        if mimetype != "application/json":
+        if (response.mimetype or "").lower() != "application/json":
+            return response
+        response.vary.add("Accept-Encoding")
+        if not gzip_allowed:
             return response
         data = response.get_data()
         if not data or len(data) < 1024:
@@ -287,28 +284,38 @@ def create_app(auth_code: str | None = None) -> Flask:
         response.set_data(compressed)
         response.headers["Content-Encoding"] = "gzip"
         response.headers["Content-Length"] = str(len(compressed))
-        vary = response.headers.get("Vary")
-        response.headers["Vary"] = "Accept-Encoding" if not vary else f"{vary}, Accept-Encoding"
         return response
 
     def _put_prepared_download(content: bytes, filename: str, mimetype: str = "application/zip") -> str:
-        now = time.time()
-        # 顺手清理 10 分钟前的临时下载，避免内存堆积。
-        for k, v in list(_prepared_downloads.items()):
-            if now - float(v.get("created_at") or 0) > 600:
-                _prepared_downloads.pop(k, None)
+        content = bytes(content)
+        if len(content) > _PREPARED_DOWNLOAD_MAX_BYTES:
+            raise ValueError("临时下载超过 64 MiB，请减少账号数量后分批导出")
+        now = time.monotonic()
         download_id = uuid.uuid4().hex
-        _prepared_downloads[download_id] = {
-            "content": bytes(content),
-            "filename": filename,
-            "mimetype": mimetype,
-            "created_at": now,
-        }
+        with _prepared_download_lock:
+            for key, item in list(_prepared_downloads.items()):
+                if now - item["created_at"] >= _PREPARED_DOWNLOAD_TTL:
+                    _prepared_downloads.pop(key, None)
+            while _prepared_downloads and (
+                len(_prepared_downloads) >= _PREPARED_DOWNLOAD_MAX_ITEMS
+                or sum(len(item["content"]) for item in _prepared_downloads.values()) + len(content) > _PREPARED_DOWNLOAD_MAX_BYTES
+            ):
+                _prepared_downloads.pop(next(iter(_prepared_downloads)))
+            _prepared_downloads[download_id] = {
+                "content": content, "filename": filename, "mimetype": mimetype, "created_at": now,
+            }
         return download_id
 
     @app.get("/api/downloads/<download_id>")
     def api_prepared_download(download_id: str):
-        item = _prepared_downloads.pop(str(download_id or ""), None)
+        key = str(download_id or "")
+        with _prepared_download_lock:
+            item = _prepared_downloads.get(key)
+            if item and time.monotonic() - item["created_at"] >= _PREPARED_DOWNLOAD_TTL:
+                _prepared_downloads.pop(key, None)
+                item = None
+            if item and request.method != "HEAD":
+                _prepared_downloads.pop(key, None)
         if not item:
             return jsonify({"ok": False, "error": "下载已过期或不存在，请重新生成"}), 404
         content = item.get("content") or b""
@@ -329,7 +336,39 @@ def create_app(auth_code: str | None = None) -> Flask:
 
     init_auth(app, auth_code=auth_code)
     register_auth_routes(app)
-    with account_inspection_service.startup_recovery_guard() as can_recover:
+
+    @app.before_request
+    def validate_json_object():
+        # SUB 导出自行限量读取 stream；不能预先解析并耗尽上传流。
+        if not request.path.startswith("/api/") or request.endpoint == "api_accounts_sub_json_export":
+            return None
+        if request.method in ("POST", "PUT", "PATCH", "DELETE"):
+            if request.is_json:
+                if not isinstance(request.get_json(silent=True), dict):
+                    return jsonify({"ok": False, "error": "请求体必须为有效 JSON 对象"}), 400
+            elif request.mimetype not in ("application/x-www-form-urlencoded", "multipart/form-data") and request.get_data():
+                return jsonify({"ok": False, "error": "请求体必须使用 JSON 对象"}), 400
+
+    @app.before_request
+    def validate_integer_parameters():
+        if not request.path.startswith("/api/"):
+            return None
+        maximum = 2**63 - 1
+        bounds = {"page": (1, maximum // 500), "page_size": (1, 500), "limit": (1, 5000),
+                  "offset": (0, maximum), "after": (0, maximum)}
+        for key, (lower, upper) in bounds.items():
+            for raw in request.args.getlist(key):
+                try:
+                    value = int(raw)
+                    if not lower <= value <= upper:
+                        raise ValueError()
+                except (ValueError, TypeError):
+                    return jsonify({"ok": False, "error": f"{key} 必须为 {lower}–{upper} 的整数"}), 400
+        for value in (request.view_args or {}).values():
+            if isinstance(value, int) and not 0 <= value <= maximum:
+                return jsonify({"ok": False, "error": "ID 超出支持范围"}), 400
+
+    with account_inspection_service.app_startup_recovery_guard() as can_recover:
         if can_recover:
             recovered_registration_jobs = db.recover_interrupted_registration_jobs()
             if recovered_registration_jobs:
@@ -341,6 +380,7 @@ def create_app(auth_code: str | None = None) -> Flask:
             if recovered_extract_links:
                 logger.warning("已恢复 %s 个因 WebUI 重启中断的提链状态", recovered_extract_links)
             db.recover_interrupted_account_inspections()
+            codex_batch_service.recover_interrupted()
             recovered_live_checks = db.recover_interrupted_live_checks()
             if recovered_live_checks:
                 logger.warning("已恢复 %s 个因 WebUI 重启中断的查活状态", recovered_live_checks)
@@ -376,6 +416,71 @@ def create_app(auth_code: str | None = None) -> Flask:
     @app.get("/exports")
     def account_export_page():
         response = make_response(render_template("account_export.html"))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.get("/codex-batches")
+    def codex_batch_page():
+        response = make_response(render_template("codex_batches.html"))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.get("/api/codex/batches")
+    def api_codex_batches():
+        try:
+            page = int(request.args.get("page", 1))
+            limit = int(request.args.get("limit", 50))
+            if page < 1 or not 1 <= limit <= 100:
+                raise ValueError()
+        except (TypeError, ValueError):
+            return jsonify({"error": "page 必须为正整数，limit 必须为 1–100 的整数"}), 400
+        return jsonify(codex_batch_service.batch_history(page=page, limit=limit))
+
+    @app.post("/api/codex/batches")
+    def api_codex_batch_start():
+        try:
+            return jsonify(codex_batch_service.start(request.get_json(silent=True))), 202
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except RuntimeError as exc:
+            return jsonify({"error": str(exc)}), 409
+
+    @app.get("/api/codex/batches/<int:batch_id>")
+    def api_codex_batch_detail(batch_id):
+        try:
+            after = max(0, int(request.args.get("after", 0)))
+            limit = max(1, min(200, int(request.args.get("limit", 100))))
+        except (TypeError, ValueError):
+            return jsonify({"error": "分页参数必须为整数"}), 400
+        batch = codex_batch_service.get_batch(batch_id, after=after, limit=limit)
+        if batch is None:
+            return jsonify({"error": "批次不存在"}), 404
+        return jsonify(batch)
+
+    @app.delete("/api/codex/batches/<int:batch_id>")
+    def api_codex_batch_delete(batch_id):
+        try:
+            deleted = codex_batch_service.delete_batch(batch_id)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 409
+        if not deleted:
+            return jsonify({"error": "批次不存在或已删除"}), 404
+        return jsonify({"ok": True, "message": "已删除批次及本批邮箱记录，不影响账号和凭据"})
+
+    @app.post("/api/codex/batches/<int:batch_id>/stop")
+    def api_codex_batch_stop(batch_id):
+        if codex_batch_service.get_batch(batch_id) is None:
+            return jsonify({"error": "批次不存在"}), 404
+        accepted = codex_batch_service.stop(batch_id)
+        return jsonify({"ok": True, "message": "已请求停止，等待在途任务退出" if accepted else "批次已结束"})
+
+    @app.get("/api/codex/batches/<int:batch_id>/emails")
+    def api_codex_batch_emails(batch_id):
+        if codex_batch_service.get_batch(batch_id) is None:
+            return jsonify({"error": "批次不存在"}), 404
+        response = make_response(codex_batch_service.email_list(batch_id))
+        response.headers["Content-Type"] = "text/plain; charset=utf-8"
+        response.headers["Content-Disposition"] = f'attachment; filename="codex-batch-{batch_id}-emails.txt"'
         response.headers["Cache-Control"] = "no-store"
         return response
 
@@ -1637,7 +1742,10 @@ def create_app(auth_code: str | None = None) -> Flask:
         buf.seek(0)
         zip_bytes = buf.getvalue()
         if isinstance(data, dict) and data.get("prepare"):
-            download_id = _put_prepared_download(zip_bytes, dl_name, "application/zip")
+            try:
+                download_id = _put_prepared_download(zip_bytes, dl_name, "application/zip")
+            except ValueError as exc:
+                return jsonify({"ok": False, "error": str(exc)}), 413
             return jsonify({
                 "ok": True,
                 "prepared": True,
@@ -2559,19 +2667,8 @@ def create_app(auth_code: str | None = None) -> Flask:
         if not email:
             return jsonify({"ok": False, "error": "email 为空"}), 400
         p = codex_retry_service.log_path(email)
-        if not p.exists():
-            return jsonify({"ok": True, "log": "", "running": False})
-        max_bytes = 50_000
-        size = p.stat().st_size
-        with p.open("rb") as f:
-            if size > max_bytes:
-                f.seek(size - max_bytes)
-            content = f.read().decode("utf-8", errors="replace")
-        return jsonify({
-            "ok": True,
-            "log": content,
-            "running": codex_retry_service.is_retrying(email),
-        })
+        return jsonify(_read_log_tail(p, max_bytes=50_000,
+                                     running_fn=lambda: codex_retry_service.is_retrying(email)))
 
     @app.get("/api/accounts/live-check-log")
     def api_account_live_check_log():

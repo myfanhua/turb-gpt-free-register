@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import random
 import threading
+import uuid
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -52,6 +53,8 @@ _WORKERS = _int_setting("PLAN_CHECK_WORKERS", 3, 1, 16)
 _QUEUE_LIMIT = _int_setting("PLAN_CHECK_QUEUE_LIMIT", 500, _WORKERS, 5000)
 _EXECUTOR = ThreadPoolExecutor(max_workers=_WORKERS, thread_name_prefix="codex-agent")
 _QUEUE_SLOTS = threading.BoundedSemaphore(_QUEUE_LIMIT)
+_ACTIVE: dict[int, str] = {}
+_ACTIVE_LOCK = threading.Lock()
 _RATE_LOCK = threading.Lock()
 _NEXT_REQUEST_AT = 0.0
 
@@ -108,7 +111,16 @@ def _safe_email_filename(email: str) -> str:
     return "".join(ch if ch.isalnum() or ch in ("@", ".", "-", "_") else "_" for ch in (email or "account"))
 
 
-def _run_generate(*, account_id: int, email: str, access_token: str, trigger: str, verify_task: bool) -> dict:
+def _release_slot(account_id, run_id):
+    with _ACTIVE_LOCK:
+        if run_id is not None:
+            if _ACTIVE.get(int(account_id)) != run_id:
+                return
+            _ACTIVE.pop(int(account_id), None)
+    _QUEUE_SLOTS.release()
+
+
+def _run_generate(*, account_id: int, email: str, access_token: str, trigger: str, verify_task: bool, run_id: str | None = None) -> dict:
     env = None
     relay = None
     route_meta: dict = {}
@@ -116,7 +128,7 @@ def _run_generate(*, account_id: int, email: str, access_token: str, trigger: st
     attempts = 0
     attempt_count = 0
     try:
-        if not db.mark_account_codex_agent_running(account_id):
+        if not db.mark_account_codex_agent_running(account_id, run_id=run_id):
             return {"ok": False, "error": "账号已删除或 Codex Agent 状态已被重置"}
         from core.codex_agent import create_codex_agent_identity
         from core.chatgpt_plan import open_plan_check_proxy, resolve_plan_check_route
@@ -269,7 +281,8 @@ def _run_generate(*, account_id: int, email: str, access_token: str, trigger: st
             "max_attempts": attempts,
             "request_timeout": timeout_seconds,
         }
-        db.update_account_codex_agent(account_id, result)
+        if not db.update_account_codex_agent(account_id, result, expected_run_id=run_id):
+            return {"ok": False, "status": "stopped", "error": "账号已删除或任务占位已变更，结果未保存"}
         logger.info("[CodexAgent] 生成成功: %s runtime=%s", email, result.get("agent_runtime_id") or "-")
         return result
     except Exception as exc:
@@ -287,7 +300,7 @@ def _run_generate(*, account_id: int, email: str, access_token: str, trigger: st
             "request_timeout": timeout_seconds,
         }
         try:
-            db.update_account_codex_agent(account_id, result)
+            db.update_account_codex_agent(account_id, result, expected_run_id=run_id)
         except Exception:
             logger.exception("[CodexAgent] 写入失败状态异常: account_id=%s", account_id)
         logger.exception("[CodexAgent] 生成失败: %s", email)
@@ -298,18 +311,44 @@ def _run_generate(*, account_id: int, email: str, access_token: str, trigger: st
                 close_browser_session(env)
             except Exception:
                 pass
-        if relay is not None:
-            relay.close()
-        _QUEUE_SLOTS.release()
+        try:
+            if relay is not None:
+                try:
+                    relay.close()
+                except Exception:
+                    logger.warning("[CodexAgent] 代理中继关闭失败", exc_info=True)
+        finally:
+            _release_slot(account_id, run_id)
+
+
+
+
+def _release_cancelled(future, account_id, run_id):
+    if not future.cancelled():
+        return
+    try:
+        db.update_account_codex_agent(account_id, {"ok": False, "status": "failed", "error": "任务在执行前取消"}, expected_run_id=run_id)
+    except Exception:
+        logger.exception("取消任务状态写回失败: account_id=%s", account_id)
+    finally:
+        _release_slot(account_id, run_id)
 
 
 def enqueue_account_codex_agent(*, account_id: int, email: str, access_token: str, trigger: str = "manual", verify_task: bool = True) -> dict:
     if not _QUEUE_SLOTS.acquire(blocking=False):
         return {"accepted": False, "busy": False, "error": "Codex Agent 队列已满"}
-    try:
-        if not db.claim_account_codex_agent(account_id, trigger=trigger):
+    claimed = False
+    run_id = uuid.uuid4().hex
+    with _ACTIVE_LOCK:
+        if int(account_id) in _ACTIVE:
             _QUEUE_SLOTS.release()
+            return {"accepted": False, "busy": True, "error": "该账号已有在途任务"}
+        _ACTIVE[int(account_id)] = run_id
+    try:
+        if not db.claim_account_codex_agent(account_id, trigger=trigger, run_id=run_id):
+            _release_slot(account_id, run_id)
             return {"accepted": False, "busy": True, "error": "该账号正在生成 Codex Agent Token"}
+        claimed = True
         fut = _EXECUTOR.submit(
             _run_generate,
             account_id=account_id,
@@ -317,8 +356,16 @@ def enqueue_account_codex_agent(*, account_id: int, email: str, access_token: st
             access_token=access_token,
             trigger=trigger,
             verify_task=verify_task,
+            run_id=run_id,
         )
+        fut.add_done_callback(lambda done: _release_cancelled(done, account_id, run_id))
         return {"accepted": True, "busy": False, "future": fut}
     except Exception:
-        _QUEUE_SLOTS.release()
+        try:
+            if claimed:
+                db.update_account_codex_agent(account_id, {"ok": False, "status": "failed", "error": "任务提交失败"}, expected_run_id=run_id)
+        except Exception:
+            logger.exception("任务提交失败后的状态写回异常: account_id=%s", account_id)
+        finally:
+            _release_slot(account_id, run_id)
         raise

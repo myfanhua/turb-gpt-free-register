@@ -151,12 +151,14 @@ def _async_raise(thread_id: int, exc_type: type[BaseException]) -> bool:
     return True
 
 
-def request_stop(email: str) -> dict:
+def request_stop(email: str, reservation: str | None = None) -> dict:
     """请求停止单个 Codex 补跑。运行中会注入停止异常；排队中会在启动前退出。"""
     key = (email or "").strip().lower()
     if not key:
         return {"ok": False, "error": "email 为空", "status": 400}
     with _RETRYING_LOCK:
+        if reservation is not None and _RESERVATIONS.get(key) != reservation:
+            return {"ok": False, "message": "任务占位已变更", "status": 409}
         thread_id = _RUNNING_THREADS.get(key)
         _STOP_REQUESTED.add(key)
         # 运行中的占位保留到 finally；排队中的任务立即使旧标识失效。

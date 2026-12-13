@@ -681,7 +681,7 @@ def wait_for_sms_code(
     from core.task_control import sleep as _task_sleep
     own_http = http is None
     http = http or _http()
-    started = time.time()
+    started = time.monotonic()
     deadline = started + (max_wait or _cfg.SMS_CODE_WAIT)
     interval = poll_interval or _cfg.SMS_POLL_INTERVAL
     try:
@@ -689,19 +689,19 @@ def wait_for_sms_code(
         total_wait = max_wait or _cfg.SMS_CODE_WAIT
         logger.info(f"[SMS] 等待短信验证码 activation_id={activation_id}，最长 {total_wait}s...")
         round_no = 0
-        while time.time() < deadline:
+        while time.monotonic() < deadline:
             try:
                 from core.registration_service import check_stop_requested
                 check_stop_requested()
             except ImportError:
                 pass
             if on_poll is not None:
-                on_poll(max(0.0, time.time() - started))
-                if time.time() >= deadline:
+                on_poll(max(0.0, time.monotonic() - started))
+                if time.monotonic() >= deadline:
                     break
             round_no += 1
-            elapsed = max(0, int(total_wait - max(0, deadline - time.time())))
-            remaining_before = max(0, int(deadline - time.time()))
+            elapsed = max(0, int(total_wait - max(0, deadline - time.monotonic())))
+            remaining_before = max(0, int(deadline - time.monotonic()))
             logger.info(
                 f"[SMS] 第 {round_no} 轮获取验证码 activation_id={activation_id}，"
                 f"已等 {elapsed}s，剩余约 {remaining_before}s"
@@ -714,7 +714,7 @@ def wait_for_sms_code(
                 if code and code not in (exclude_codes or ()):
                     logger.info(f"[SMS:L] 第 {round_no} 轮收到验证码：{code}")
                     return code
-                remaining = max(0, int(deadline - time.time()))
+                remaining = max(0, int(deadline - time.monotonic()))
                 logger.info(
                     f"[SMS:L] 第 {round_no} 轮未收到验证码，状态={status or raw or 'WAIT'}，"
                     f"{interval}s 后重试（剩余 {remaining}s）"
@@ -730,7 +730,7 @@ def wait_for_sms_code(
                 if code and code not in (exclude_codes or ()):
                     logger.info(f"[SMS:H] 第 {round_no} 轮收到验证码：{code}")
                     return code
-                remaining = max(0, int(deadline - time.time()))
+                remaining = max(0, int(deadline - time.monotonic()))
                 logger.info(
                     f"[SMS:H] 第 {round_no} 轮未收到验证码，状态={status or raw or 'WAIT'}，"
                     f"{interval}s 后重试（剩余 {remaining}s）"
@@ -773,7 +773,7 @@ def wait_for_sms_code(
             if text == "STATUS_CANCEL":
                 raise SmsProviderError("激活已被取消（STATUS_CANCEL）")
             # STATUS_WAIT_CODE / STATUS_WAIT_RETRY:* / STATUS_WAIT_RESEND → 继续等
-            remaining = max(0, int(deadline - time.time()))
+            remaining = max(0, int(deadline - time.monotonic()))
             logger.info(f"[SMS] 第 {round_no} 轮未收到验证码，状态={text}，{interval}s 后重试（剩余 {remaining}s）")
             _task_sleep(interval)
 

@@ -31,9 +31,9 @@ class InspectionLease:
                 handle.close()
 
 
-def acquire_inspection_lease() -> InspectionLease | None:
+def acquire_inspection_lease(name: str = "inspection") -> InspectionLease | None:
     db._ensure_sqlite()
-    path = db._active_sqlite_path().resolve().with_suffix('.inspection.lock')
+    path = db._active_sqlite_path().resolve().with_suffix(f'.{name}.lock')
     handle = path.open('a+b')
     try:
         if path.stat().st_size == 0:

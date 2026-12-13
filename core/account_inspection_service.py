@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import math
 import time
 import threading
@@ -218,15 +219,40 @@ def _run(run: dict) -> None:
         db.save_account_inspection(run)
 
 
+_STARTUP_RECOVERED = set()
+_STARTUP_RECOVERY_LOCK = threading.Lock()
+
+
 @contextmanager
 def startup_recovery_guard():
-    """同库巡检仍持有进程锁时，其他实例不得把它及其阶段任务恢复为失败。"""
+    """巡检仍持有进程锁时，不允许恢复它和阶段任务。"""
     lease = acquire_inspection_lease()
     try:
         yield lease is not None
     finally:
         if lease is not None:
             lease.close()
+
+
+@contextmanager
+def app_startup_recovery_guard():
+    """同一进程/数据库实例只做一次应用启动恢复。"""
+    db._ensure_sqlite()
+    path = db._active_sqlite_path().resolve()
+    key = (os.getpid(), str(path), path.stat().st_ino)
+    with _STARTUP_RECOVERY_LOCK:
+        if key in _STARTUP_RECOVERED:
+            # 常规队列不能重复恢复，但已释放所有权锁的孤儿巡检仍需解锁。
+            with startup_recovery_guard() as can_recover:
+                if can_recover:
+                    _recover_orphaned_inspections()
+            yield False
+            return
+        with startup_recovery_guard() as can_recover:
+            yield can_recover
+            # yield 抛错时不缓存成功，下次初始化仍能重试。
+            if can_recover:
+                _STARTUP_RECOVERED.add(key)
 
 
 def _run_with_lease(run, lease):

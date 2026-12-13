@@ -1,0 +1,139 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Codex 批次补跑</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f5f7fb;color:#172033;font:14px/1.7 system-ui,sans-serif}main{max-width:1060px;margin:32px auto;padding:0 20px}header,.bar{display:flex;gap:16px;justify-content:space-between;align-items:center;flex-wrap:wrap}section{margin:20px 0;padding:24px;background:white;border:1px solid #e2e8f0;border-radius:12px}h1,h2{margin:0}h2{font-size:18px}p,.hint{color:#64748b}label{display:block;margin:12px 0}input[type=number],select{padding:8px;border:1px solid #cbd5e1;border-radius:6px;font:inherit;max-width:100%}button,.download{padding:8px 16px;border:0;border-radius:6px;background:#2563eb;color:#fff;font:inherit;cursor:pointer;text-decoration:none}button:disabled{opacity:.45;cursor:not-allowed}a{color:#2563eb}#stop{background:#b91c1c}.fields{display:flex;gap:30px;flex-wrap:wrap}#message{white-space:pre-wrap;overflow-wrap:anywhere}#progress{font-weight:600}.table{overflow:auto}table{width:100%;border-collapse:collapse}th,td{text-align:left;border-bottom:1px solid #e2e8f0;padding:10px;white-space:nowrap}button:focus-visible,a:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid #93c5fd;outline-offset:2px}[hidden]{display:none!important}
+</style>
+</head>
+<body><main>
+<header><h1>Codex 批次补跑</h1><a href="/">← 返回控制台</a></header>
+<section>
+<form id="form">
+<h2>新建目标批次</h2>
+<div class="fields"><label>目标成功数 <input id="target" type="number" min="1" max="100000" value="10" required></label><label>并发数 <input id="workers" type="number" min="1" max="16" value="3" required></label></div>
+<label><input id="free" type="checkbox"> 仅 free 不可试用套餐账号（已查套且无任何套餐优惠）</label>
+<label><input id="never" type="checkbox"> 仅从未成功授权 Codex 的账号（含注册阶段成功记录）</label>
+<p>不勾选则不限制相应资格。自动排除归档、废号、注册未完成和正在补跑的账号；每个邮箱每批最多尝试一次，失败后继续换号，直到成功达标或可用账号耗尽。</p>
+<button id="start" type="submit">开始批次补跑</button>
+</form>
+<p id="message" role="status" aria-live="polite">正在读取批次记录…</p>
+</section>
+<section>
+<div class="bar"><h2>批次记录</h2><label>查看批次 <select id="history" aria-label="查看批次"><option value="">暂无批次</option></select></label></div>
+<div class="bar"><button id="historyPrevious" type="button" disabled>较新批次</button><span id="historyPage">第 1 页 · 共 0 批</span><button id="historyNext" type="button" disabled>更早批次</button></div>
+<p id="progress" aria-live="polite">暂无记录</p><p id="reason"></p>
+<div class="bar"><div><button id="stop" type="button" disabled>停止本批次</button> <button id="delete" type="button" disabled>删除本批记录</button></div><a id="download" class="download" hidden>下载本批邮箱 TXT</a></div>
+<div id="deleteConfirmation" hidden role="group" aria-labelledby="deleteWarning"><p id="deleteWarning"></p><button id="confirmDelete" type="button">确认删除</button> <button id="cancelDelete" type="button">取消</button></div>
+<p class="hint">历史批次可分页查看、下载邮箱名单。删除仅移除本批记录和邮箱明细，不影响账号、凭据及曾成功标记；删除后不能恢复。</p>
+<p class="hint">停止后不再补位；在途网络请求退出可能需要等待。邮箱名单持久化保存，包含成功、失败、停止和中断的尝试，不含密码或 Token。服务重启后批次标记中断，不会自动重跑。</p>
+<div class="table"><table><thead><tr><th>邮箱</th><th>结果</th><th>开始时间</th><th>结束时间</th></tr></thead><tbody id="rows"></tbody></table></div>
+<div class="bar"><button id="previous" type="button" disabled>上一页</button><span id="page">第 1 页 · 每页 100 条</span><button id="next" type="button" disabled>下一页</button></div>
+</section>
+</main>
+<script>
+const $=id=>document.getElementById(id);
+const labels={running:'运行中',stopping:'停止中',stopped:'已停止',completed:'已达标',exhausted:'账号耗尽',interrupted:'服务中断',failed:'失败',success:'成功'};
+let viewRevision=0, refreshQueued=false, disposed=false, detailVersion='', historyVersion='', historyPage=1, historyPages=1, deleteTarget='', deleting=false, selected='', cursor=0, cursors=[], nextCursor=0, timer=null, refreshing=false, submitting=false;
+async function api(url,options={}){
+  const controller=new AbortController(), timeout=setTimeout(()=>controller.abort(),15000);
+  try{const r=await fetch(url,{...options,signal:controller.signal});const data=await r.json();if(!r.ok)throw new Error(data.error||('HTTP '+r.status));return data;}
+  catch(e){if(e.name==='AbortError')throw new Error('请求超时，请刷新查看批次状态，勿重复启动');throw e;}
+  finally{clearTimeout(timeout);}
+}
+function resetPage(){cursor=0;cursors=[];nextCursor=0;}
+function cancelDeletion(){deleteTarget='';$('deleteConfirmation').hidden=true;}
+function clearDetail(){
+  detailVersion='';resetPage();cancelDeletion();$('rows').replaceChildren();$('progress').textContent='暂无记录';$('reason').textContent='';
+  $('stop').disabled=true;$('delete').disabled=true;$('download').hidden=true;
+  $('previous').disabled=true;$('next').disabled=true;$('page').textContent='第 1 页 · 每页 100 条';
+}
+function render(batch){
+  $('progress').textContent=`批次 #${batch.id} · ${labels[batch.status]||batch.status} · 成功 ${batch.success_count}/${batch.target} · 失败/停止 ${batch.failed_count} · 在途 ${batch.running_count} · 已尝试 ${batch.attempted_count}`;
+  $('reason').textContent=`并发 ${batch.workers}；${batch.free_no_trial?'仅 free 不可试用':'不限套餐'}；${batch.never_succeeded?'从未成功':'不限历史成功'}。${batch.reason||''}`;
+  $('stop').disabled=!['running','stopping'].includes(batch.status)||batch.status==='stopping';
+  $('delete').disabled=deleting||['running','stopping'].includes(batch.status);
+  if(deleteTarget!==String(batch.id)||['running','stopping'].includes(batch.status))cancelDeletion();
+  $('download').hidden=false;$('download').href=`/api/codex/batches/${batch.id}/emails`;
+  $('rows').replaceChildren();
+  for(const row of batch.attempts.slice(0,100)){
+    const tr=document.createElement('tr');
+    for(const text of [row.email,labels[row.status]||row.status,row.created_at,row.completed_at||'—']){const td=document.createElement('td');td.textContent=text;tr.appendChild(td);}
+    $('rows').appendChild(tr);
+  }
+  nextCursor=batch.attempts.length>100?batch.attempts[99].id:0;
+  $('next').disabled=!nextCursor;$('previous').disabled=!cursors.length;
+  $('page').textContent=`第 ${cursors.length+1} 页 · 每页 100 条`;
+}
+async function refresh(){
+  if(disposed)return;
+  if(refreshing||deleting){refreshQueued=true;return;}
+  refreshing=true;refreshQueued=false;clearTimeout(timer);
+  const revision=viewRevision;
+  try{
+    const requestedPage=historyPage;
+    const data=await api(`/api/codex/batches?page=${requestedPage}&limit=50`);
+    if(disposed||revision!==viewRevision||requestedPage!==historyPage)return;
+    historyPage=data.page;historyPages=data.pages;
+    $('historyPage').textContent=`第 ${historyPage}/${historyPages} 页 · 共 ${data.total} 批`;
+    $('historyPrevious').disabled=historyPage<=1;$('historyNext').disabled=historyPage>=historyPages;
+    const active=data.active_batch;
+    $('start').disabled=submitting||!!active;
+    if(!data.batches.some(b=>String(b.id)===selected)){selected=data.batches.length?String(data.batches[0].id):'';clearDetail();}
+    const history=$('history'), version=JSON.stringify([historyPage,data.batches.map(b=>[b.id,b.status])]);
+    if(historyVersion!==version){
+      history.replaceChildren();
+      if(!data.batches.length){const empty=document.createElement('option');empty.value='';empty.textContent='暂无批次';history.appendChild(empty);}
+      for(const batch of data.batches){const option=document.createElement('option');option.value=String(batch.id);option.textContent=`#${batch.id} · ${labels[batch.status]||batch.status} · ${batch.created_at}`;history.appendChild(option);}
+      historyVersion=version;
+    }
+    history.value=selected;
+    if(selected){
+      const id=selected, after=cursor;
+      const batch=await api(`/api/codex/batches/${id}?after=${after}&limit=101`);
+      if(disposed||revision!==viewRevision||id!==selected||after!==cursor)return;
+      const version=JSON.stringify(batch);
+      if(detailVersion!==version){render(batch);detailVersion=version;}
+    }
+    $('message').textContent=active?`批次 #${active.id} 正在执行；同一时间只运行一个目标批次。`:'可新建批次，或查看历史邮箱记录。';
+  }catch(e){if(!disposed&&revision===viewRevision)$('message').textContent='读取失败：'+e.message;}
+  finally{refreshing=false;if(!disposed){clearTimeout(timer);timer=setTimeout(refresh,refreshQueued?0:2000);}}
+}
+$('form').addEventListener('submit',async e=>{
+  e.preventDefault();if(submitting)return;viewRevision++;submitting=true;$('start').disabled=true;
+  try{const batch=await api('/api/codex/batches',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({target:Number($('target').value),workers:Number($('workers').value),free_no_trial:$('free').checked,never_succeeded:$('never').checked})});selected=String(batch.id);historyPage=1;resetPage();await refresh();}
+  catch(error){$('message').textContent='启动失败：'+error.message;}
+  finally{submitting=false;}
+});
+$('stop').addEventListener('click',async()=>{
+  if(!selected)return;viewRevision++;detailVersion='';$('stop').disabled=true;
+  try{const result=await api(`/api/codex/batches/${selected}/stop`,{method:'POST'});$('message').textContent=result.message;await refresh();}
+  catch(error){$('message').textContent='停止失败：'+error.message;$('stop').disabled=false;}
+});
+$('delete').addEventListener('click',()=>{
+  if(!selected||deleting)return;deleteTarget=selected;
+  $('deleteWarning').textContent=`确定删除批次 #${deleteTarget} 及其邮箱明细？此操作不可恢复，不会删除账号或凭据。`;
+  $('deleteConfirmation').hidden=false;
+});
+$('cancelDelete').addEventListener('click',cancelDeletion);
+$('confirmDelete').addEventListener('click',async()=>{
+  if(!deleteTarget||deleting)return;
+  const id=deleteTarget;viewRevision++;deleting=true;$('confirmDelete').disabled=true;$('delete').disabled=true;
+  try{
+    const result=await api(`/api/codex/batches/${id}`,{method:'DELETE'});
+    if(selected===id){selected='';clearDetail();}
+    historyVersion='';cancelDeletion();deleting=false;await refresh();$('message').textContent=result.message;
+  }catch(error){$('message').textContent='删除失败：'+error.message;}
+  finally{deleting=false;detailVersion='';$('confirmDelete').disabled=false;clearTimeout(timer);if(!disposed)timer=setTimeout(refresh,2000);}
+});
+$('historyPrevious').addEventListener('click',()=>{if(historyPage>1){viewRevision++;historyPage--;selected='';clearDetail();refresh();}});
+$('historyNext').addEventListener('click',()=>{if(historyPage<historyPages){viewRevision++;historyPage++;selected='';clearDetail();refresh();}});
+$('history').addEventListener('change',()=>{viewRevision++;selected=$('history').value;clearDetail();refresh();});
+$('next').addEventListener('click',()=>{if(nextCursor){viewRevision++;cursors.push(cursor);cursor=nextCursor;refresh();}});
+$('previous').addEventListener('click',()=>{if(cursors.length){viewRevision++;cursor=cursors.pop();refresh();}});
+window.addEventListener('pagehide',()=>{disposed=true;viewRevision++;clearTimeout(timer);});
+window.addEventListener('pageshow',event=>{if(event.persisted){disposed=false;refresh();}});
+refresh();
+</script>
+</body></html>

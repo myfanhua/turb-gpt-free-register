@@ -119,7 +119,7 @@ class TigerSmsTests(unittest.TestCase):
                     sms.wait_for_sms_code('123', self.http, max_wait=1)
 
     def test_poll_timeout(self):
-        with patch.object(sms.time, 'time', side_effect=[0, 2]):
+        with patch.object(sms.time, 'monotonic', side_effect=[0, 2]):
             with self.assertRaises(sms.SmsCodeTimeout):
                 sms.wait_for_sms_code('123', self.http, max_wait=1)
         self.http.get.assert_not_called()

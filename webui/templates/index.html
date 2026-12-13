@@ -2060,10 +2060,6 @@
       </svg>
       <span class="sidebar-item-label">账号</span>
     </button>
-    <a href="/exports" class="sidebar-item">
-      <svg class="sidebar-item-icon" viewBox="0 0 24 24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg>
-      <span class="sidebar-item-label">导出</span>
-    </a>
     <button type="button" data-tab="codex" class="sidebar-item">
       <svg class="sidebar-item-icon" viewBox="0 0 24 24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>
@@ -2082,6 +2078,11 @@
       </svg>
       <span class="sidebar-item-label">配置</span>
     </button>
+    <a href="/exports" class="sidebar-item">
+      <svg class="sidebar-item-icon" viewBox="0 0 24 24" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 17v4h14v-4"/></svg>
+      <span class="sidebar-item-label">导出</span>
+    </a>
+    <a href="/codex-batches" class="sidebar-item"><span class="sidebar-item-label">Codex 批次补跑</span></a>
   </nav>
   <div class="sidebar-footer">
     <a href="https://t.me/+gu_cvEKq_vcyZWRl" target="_blank" rel="noopener noreferrer">
@@ -3148,6 +3149,11 @@ function closeLiveLogModal() {
   updateModalScrollLock();
 }
 function openQrModal(url) {
+  try {
+    const parsed = new URL(String(url), window.location.href);
+    if (!['http:', 'https:'].includes(parsed.protocol)) throw new Error('invalid protocol');
+    url = parsed.href;
+  } catch (_) { showToast('二维码仅支持 HTTP/HTTPS 地址'); return; }
   $('#qrImage').src = url;
   $('#qrOpenLink').href = url;
   $('#qrOpenLink').textContent = url;
@@ -3554,12 +3560,12 @@ function _planCell(r) {
   const ok = r.plan_check_ok;
   const err = r.plan_check_error || '';
   const plan = (r.current_plan_type || r.plan_type || '-').toString();
-  const checked = r.plan_checked_at ? `查询: ${esc(r.plan_checked_at)}` : '未查询实时套餐';
+  const checked = r.plan_checked_at ? `查询: ${r.plan_checked_at}` : '未查询实时套餐';
   const route = (r.plan_check_network_route || '').toString();
   const routeLabel = route === 'proxy' ? `网络: 代理${r.plan_check_proxy_used ? ` (${r.plan_check_proxy_used})` : ''}` :
     route === 'direct_fallback' ? `网络: 直连回退${r.plan_check_proxy_fallback_reason ? ` (${r.plan_check_proxy_fallback_reason})` : ''}` :
     route === 'direct' ? '网络: 直连' : '';
-  const title = [err ? esc(err) : checked, routeLabel].filter(Boolean).join('；');
+  const title = [err || checked, routeLabel].filter(Boolean).join('；');
   const campaigns = (r.eligible_promo_campaigns && typeof r.eligible_promo_campaigns === 'object') ? r.eligible_promo_campaigns : {};
   const promoSummaries = _promoSummaries(campaigns);
   if (['queued','running'].includes(r.plan_check_status)) {
@@ -3583,7 +3589,7 @@ function _planCell(r) {
   if (lower === 'free') {
     const checkedOk = ok === true || r.plan_check_status === 'success';
     if (!checkedOk) {
-      return `<span class="pill status-running" title="${title}">${esc(plan)}（待查资格）</span>`;
+      return `<span class="pill status-running" title="${esc(title)}">${esc(plan)}（待查资格）</span>`;
     }
     const cls = promoSummaries.length ? 'status-success' : 'status-used';
     const t = promoSummaries.length ? `${title}；可用套餐优惠：${promoSummaries.join('；')}` : title;

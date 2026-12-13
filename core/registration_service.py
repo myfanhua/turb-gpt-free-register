@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from core import codex_retry_service, db
+from core.log_tail import read_log_tail
 
 logger = logging.getLogger(__name__)
 
@@ -840,12 +841,4 @@ def read_job_log(job_id: int, max_bytes: int = 50_000) -> str:
     job = db.get_job(job_id)
     if not job or not job.get("log_file"):
         return ""
-    p = Path(job["log_file"])
-    if not p.exists():
-        return ""
-    size = p.stat().st_size
-    with p.open("rb") as f:
-        if size > max_bytes:
-            f.seek(size - max_bytes)
-        data = f.read()
-    return data.decode("utf-8", errors="replace")
+    return read_log_tail(Path(job["log_file"]), max_bytes)

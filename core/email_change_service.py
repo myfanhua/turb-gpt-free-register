@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+import uuid
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -387,16 +388,25 @@ def _check_live_in_current_session(
     return result
 
 
-def _run(account_id: int, source: str) -> dict:
+def _safe_append_log(account_id, message, **kwargs):
+    try:
+        _append_log(account_id, message, **kwargs)
+    except Exception:
+        logger.warning("[邮箱换绑] 辅助日志写入失败: account_id=%s", account_id, exc_info=True)
+
+
+def _run(account_id: int, source: str, run_id: str | None = None) -> dict:
     new_email = ""
     task_started = time.monotonic()
     stage = "初始化"
     with _LOCK:
         _RUNNING.add(account_id)
     try:
-        _append_log(account_id, f"任务执行开始：account_id={account_id} source={source}")
+        _safe_append_log(account_id, f"任务执行开始：account_id={account_id} source={source}")
         stage = "读取账号"
         account = db.get_account(account_id)
+        if run_id is not None and account and account.get("email_change_run_id") != run_id:
+            return {"ok": False, "error": "换绑任务占位已失效"}
         if not account:
             raise RuntimeError("账号不存在")
         token = str(account.get("access_token") or "").strip()
@@ -405,10 +415,10 @@ def _run(account_id: int, source: str) -> dict:
         stage = "领取新邮箱"
         acquire_started = time.monotonic()
         new_email = acquire_email_from_source(source)
-        _append_log(account_id, f"新邮箱领取成功：source={source} email={new_email} cost={_cost(acquire_started)}")
+        _safe_append_log(account_id, f"新邮箱领取成功：source={source} email={new_email} cost={_cost(acquire_started)}")
         if new_email.lower() == str(account.get("email") or "").lower():
             raise RuntimeError("领取到的邮箱与当前邮箱相同")
-        if not db.mark_account_email_change_running(account_id, new_email):
+        if not db.mark_account_email_change_running(account_id, new_email, **({"run_id": run_id} if run_id is not None else {})):
             raise RuntimeError("换绑任务状态已失效")
 
         stage = "创建网络会话"
@@ -417,15 +427,15 @@ def _run(account_id: int, source: str) -> dict:
         current_email = str(account.get("email") or "").strip()
         current_source = str(account.get("email_source") or "").strip().lower()
         session = _new_session(account_id, saved_proxy or None, email=current_email)
-        _append_log(
+        _safe_append_log(
             account_id,
             f"网络会话已创建：route={'账号代理' if saved_proxy else '全局代理池/默认网络'} "
             f"proxy={_proxy_label(getattr(session, 'proxy', None))}",
         )
-        _append_log(account_id, f"指纹摘要：{session.fingerprint_summary_text()}")
+        _safe_append_log(account_id, f"指纹摘要：{session.fingerprint_summary_text()}")
 
         logger.info("[邮箱换绑] begin account_id=%s old=%s new=%s source=%s", account_id, account.get("email"), new_email, source)
-        _append_log(account_id, f"开始换绑：原邮箱={account.get('email') or '-'}，新邮箱={new_email}，来源={source}")
+        _safe_append_log(account_id, f"开始换绑：原邮箱={account.get('email') or '-'}，新邮箱={new_email}，来源={source}")
         stage = "发送新邮箱验证码/按需重认证"
         session, token, after_ts, reauthenticated = _begin_change_with_optional_reauth(
             session,
@@ -435,14 +445,14 @@ def _run(account_id: int, source: str) -> dict:
             new_email=new_email,
             access_token=token,
         )
-        _append_log(
+        _safe_append_log(
             account_id,
             f"新邮箱验证码发送成功，开始等待 OTP；reauth={'yes' if reauthenticated else 'no'}",
         )
         stage = "等待新邮箱 OTP"
         otp_started = time.monotonic()
         otp = wait_for_otp(new_email, after_ts=after_ts, email_source=source, force_service=True)
-        _append_log(account_id, f"新邮箱 OTP 获取成功：source={source} cost={_cost(otp_started)}（验证码不写入日志）")
+        _safe_append_log(account_id, f"新邮箱 OTP 获取成功：source={source} cost={_cost(otp_started)}（验证码不写入日志）")
         stage = "验证新邮箱 OTP"
         _, session = _post_with_network_retry(
             session, account_id=account_id,
@@ -450,15 +460,17 @@ def _run(account_id: int, source: str) -> dict:
             payload={"email": new_email, "code": otp},
             fingerprint_email=current_email,
         )
-        _append_log(account_id, "新邮箱 OTP 服务端验证成功，开始更新本地账号记录")
+        _safe_append_log(account_id, "新邮箱 OTP 服务端验证成功，开始更新本地账号记录")
 
         stage = "更新本地账号"
         db_started = time.monotonic()
-        db.finish_account_email_change(
+        if not db.finish_account_email_change(
             account_id, ok=True, new_email=new_email, source=source,
             material_line=email_material_line(new_email, source),
-        )
-        _append_log(account_id, f"本地账号更新成功：current_email={new_email}，旧 AT 已清空，cost={_cost(db_started)}")
+            expected_run_id=run_id,
+        ):
+            return {"ok": False, "id": account_id, "error": "账号已删除或换绑任务占位已变更"}
+        _safe_append_log(account_id, f"本地账号更新成功：current_email={new_email}，旧 AT 已清空，cost={_cost(db_started)}")
         # 抓包显示 verify 后旧 AT 会立刻 401，但当前会话中的 __cf_bm、OAuth
         # Cookie 和出口连续性仍然有效。优先在该会话内重新登录，避免另建会话后
         # `/api/auth/csrf` 被 CF 403；原会话失败时再退回后台查活队列。
@@ -472,7 +484,7 @@ def _run(account_id: int, source: str) -> dict:
             )
             live_mode = "same_session"
         except Exception as live_exc:
-            _append_log(
+            _safe_append_log(
                 account_id,
                 f"原会话查活失败：{type(live_exc).__name__}: {str(live_exc)[:300]}；改用后台查活队列",
             )
@@ -480,7 +492,7 @@ def _run(account_id: int, source: str) -> dict:
             live_result = _enqueue_live_check_after_change(account_id, new_email)
             live_mode = "queued"
         logger.info("[邮箱换绑] 成功 account_id=%s new=%s；已执行换绑后查活", account_id, new_email)
-        _append_log(account_id, f"换绑任务完成：live_check_mode={live_mode} total={_cost(task_started)}")
+        _safe_append_log(account_id, f"换绑任务完成：live_check_mode={live_mode} total={_cost(task_started)}")
         return {
             "ok": True, "id": account_id, "email": new_email,
             "live_check_started": bool(live_result.get("ok") or live_result.get("accepted")),
@@ -489,14 +501,14 @@ def _run(account_id: int, source: str) -> dict:
         }
     except Exception as exc:
         error = f"{type(exc).__name__}: {exc}"
-        db.finish_account_email_change(account_id, ok=False, new_email=new_email or None, source=source, error=error)
-        _append_log(account_id, f"换绑失败：stage={stage} total={_cost(task_started)} error={error}")
+        db.finish_account_email_change(account_id, ok=False, new_email=new_email or None, source=source, error=error, expected_run_id=run_id)
+        _safe_append_log(account_id, f"换绑失败：stage={stage} total={_cost(task_started)} error={error}")
         if new_email:
             try:
                 release_email_if_unconsumed(new_email, note=f"账号 #{account_id} 换绑失败: {error[:300]}")
-                _append_log(account_id, f"失败邮箱处理完成：已请求回收 email={new_email}")
+                _safe_append_log(account_id, f"失败邮箱处理完成：已请求回收 email={new_email}")
             except Exception:
-                _append_log(account_id, f"失败邮箱回收异常：email={new_email}")
+                _safe_append_log(account_id, f"失败邮箱回收异常：email={new_email}")
                 logger.exception("[邮箱换绑] 回收新邮箱失败: %s", new_email)
         logger.exception("[邮箱换绑] 失败 account_id=%s", account_id)
         return {"ok": False, "id": account_id, "error": error}
@@ -509,20 +521,42 @@ def _run(account_id: int, source: str) -> dict:
 def enqueue(account_id: int, source: str, trigger: str = "manual") -> dict:
     account_id = int(account_id)
     source = str(source or "").strip().lower()
+    with _LOCK:
+        if account_id in _RUNNING:
+            return {"accepted": False, "busy": True, "error": "该账号正在换绑"}
     if not _SLOTS.acquire(blocking=False):
         return {"accepted": False, "error": "邮箱换绑队列已满"}
-    if not db.claim_account_email_change(account_id, source, trigger):
-        _SLOTS.release()
-        return {"accepted": False, "busy": True, "error": "账号正在换绑或不存在"}
-    _append_log(account_id, f"换绑任务已入队：source={source} trigger={trigger}", clear=True)
+    claimed = False
+    run_id = uuid.uuid4().hex
     try:
-        future = _EXECUTOR.submit(_run, account_id, source)
+        if not db.claim_account_email_change(account_id, source, trigger, run_id=run_id):
+            _SLOTS.release()
+            return {"accepted": False, "busy": True, "error": "账号正在换绑或不存在"}
+        claimed = True
+        _append_log(account_id, f"换绑任务已入队：source={source} trigger={trigger}", clear=True)
+        future = _EXECUTOR.submit(_run, account_id, source, run_id=run_id)
+        future.add_done_callback(lambda done: _release_cancelled(done, account_id, run_id))
         return {"accepted": True, "future": future}
     except Exception as exc:
-        _SLOTS.release()
-        db.finish_account_email_change(account_id, ok=False, error=str(exc))
-        _append_log(account_id, f"换绑任务提交失败：{type(exc).__name__}: {exc}")
+        try:
+            if claimed:
+                db.finish_account_email_change(account_id, ok=False, error=str(exc), expected_run_id=run_id)
+        except Exception:
+            logger.exception("[邮箱换绑] 提交失败状态写回异常: account_id=%s", account_id)
+        finally:
+            _SLOTS.release()
         return {"accepted": False, "error": str(exc)}
+
+
+def _release_cancelled(future, account_id, run_id):
+    if not future.cancelled():
+        return
+    try:
+        db.finish_account_email_change(account_id, ok=False, error="任务在执行前取消", expected_run_id=run_id)
+    except Exception:
+        logger.exception("[邮箱换绑] 取消状态写回失败: account_id=%s", account_id)
+    finally:
+        _SLOTS.release()
 
 
 def is_running(account_id: int) -> bool:

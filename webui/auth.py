@@ -10,7 +10,7 @@ import secrets
 from datetime import timedelta
 from typing import Any
 
-from flask import Response, jsonify, redirect, render_template, request, session, url_for
+from flask import current_app, has_app_context, Response, jsonify, redirect, render_template, request, session, url_for
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +45,7 @@ def init_auth(app: Any, *, auth_code: str | None = None) -> str:
         _GENERATED = False
 
     _AUTH_CODE = code
+    app.extensions["webui_auth"] = {"code": code, "generated": _GENERATED}
     session_secret = os.getenv("WEBUI_SESSION_SECRET") or os.getenv("FLASK_SECRET_KEY")
     if not session_secret:
         # 授权码来自 .env 时，用带命名空间的摘要生成稳定签名密钥；修改授权码会自然注销旧会话。
@@ -59,11 +60,11 @@ def init_auth(app: Any, *, auth_code: str | None = None) -> str:
 
 
 def is_generated_code() -> bool:
-    return _GENERATED
+    return current_app.extensions["webui_auth"]["generated"] if has_app_context() else _GENERATED
 
 
 def expected_auth_code() -> str:
-    return _AUTH_CODE or ""
+    return current_app.extensions["webui_auth"]["code"] if has_app_context() else (_AUTH_CODE or "")
 
 
 def _extract_auth_code() -> str:
@@ -79,7 +80,7 @@ def _extract_auth_code() -> str:
 
 def code_is_valid(code: str) -> bool:
     expected = expected_auth_code()
-    return bool(expected) and bool(code) and hmac.compare_digest(str(code), expected)
+    return bool(expected) and bool(code) and hmac.compare_digest(str(code).encode("utf-8"), expected.encode("utf-8"))
 
 
 def request_is_authorized() -> bool:
@@ -117,7 +118,7 @@ def register_auth_routes(app: Any) -> None:
     def _auth_login():
         error = ""
         next_url = request.values.get("next") or "/"
-        if not str(next_url).startswith("/") or str(next_url).startswith("//"):
+        if not str(next_url).startswith("/") or str(next_url).startswith("//") or "\\" in next_url or any(ord(c) < 32 for c in next_url):
             next_url = "/"
         if request.method == "POST":
             code = (request.form.get("auth_code") or "").strip()

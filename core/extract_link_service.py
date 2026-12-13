@@ -6,7 +6,9 @@ import json
 import logging
 import os
 import threading
+import uuid
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from urllib.parse import quote, urlencode
@@ -75,6 +77,8 @@ _WORKERS = _int_setting("EXTRACT_LINK_WORKERS", 3, 1, 16)
 _QUEUE_LIMIT = _int_setting("EXTRACT_LINK_QUEUE_LIMIT", 500, _WORKERS, 5000)
 _EXECUTOR = ThreadPoolExecutor(max_workers=_WORKERS, thread_name_prefix="extract-link")
 _QUEUE_SLOTS = threading.BoundedSemaphore(_QUEUE_LIMIT)
+_ACTIVE: dict[int, str] = {}
+_ACTIVE_LOCK = threading.Lock()
 
 
 def queue_settings() -> dict:
@@ -153,6 +157,7 @@ def _iter_sse_events(*, job_id: str, cdk: str):
     base = _api_base()
     timeout = _int_setting("EXTRACT_LINK_EVENT_TIMEOUT", 180, 30, 900)
     url = f"{base}/api/jobs/{quote(job_id, safe='')}/events?{urlencode({'cdk': _cdk(cdk)})}"
+    deadline = time.monotonic() + timeout
     s = _session()
     try:
         if s is None:
@@ -161,6 +166,8 @@ def _iter_sse_events(*, job_id: str, cdk: str):
                 event = "message"
                 data_lines: list[str] = []
                 for raw in resp:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("提链事件流超过总等待时间")
                     line = raw.decode("utf-8", "replace").rstrip("\r\n")
                     if line == "":
                         if data_lines:
@@ -193,6 +200,8 @@ def _iter_sse_events(*, job_id: str, cdk: str):
         event = "message"
         data_lines: list[str] = []
         for raw in resp.iter_lines():
+            if time.monotonic() >= deadline:
+                raise TimeoutError("提链事件流超过总等待时间")
             if raw is None:
                 continue
             if isinstance(raw, bytes):
@@ -266,41 +275,53 @@ def _format_failure_reason(exc: Exception, logs: list[str] | None = None, last_e
     return reason[:500]
 
 
-def _run_extract(*, account_id: int, email: str, access_token: str, link_type: str, cdk: str, trigger: str) -> dict:
-    logs: list[str] = []
+def _release_slot(account_id, run_id):
+    with _ACTIVE_LOCK:
+        if run_id is not None:
+            if _ACTIVE.get(int(account_id)) != run_id:
+                return
+            _ACTIVE.pop(int(account_id), None)
+    _QUEUE_SLOTS.release()
+
+
+def _run_extract(*, account_id: int, email: str, access_token: str, link_type: str, cdk: str, trigger: str, run_id: str | None = None) -> dict:
+    logs = deque(maxlen=200)
     last_event = None
     try:
-        if not db.mark_account_extract_running(account_id):
+        if not db.mark_account_extract_running(account_id, run_id=run_id):
             return {"ok": False, "error": "账号已删除或提链状态已被重置"}
         job = _create_extract_job(token=access_token, link_type=link_type, cdk=cdk)
         job_id = str(job.get("job_id") or "")
-        db.update_account_extract(account_id, {
+        if not db.update_account_extract(account_id, {
             "ok": False,
             "status": "running",
             "job_id": job_id,
             "link_type": link_type,
             "message": "提链任务已创建，等待结果",
             "cdk_remaining": job.get("cdk_remaining"),
-        })
+        }, expected_run_id=run_id):
+            return {"ok": False, "status": "stopped", "error": "任务占位已变更，停止监听旧提链任务"}
         for event, data in _iter_sse_events(job_id=job_id, cdk=cdk):
             last_event = {"event": event, "data": data}
             if event == "log":
                 msg = str((data or {}).get("message") or "")[:300]
                 if msg:
                     logs.append(msg)
-                    db.update_account_extract(account_id, {
+                    if not db.update_account_extract(account_id, {
                         "ok": False,
                         "status": "running",
                         "job_id": job_id,
                         "link_type": link_type,
                         "message": msg,
-                    })
+                    }, expected_run_id=run_id):
+                        return {"ok": False, "status": "stopped", "error": "任务占位已变更，停止监听旧提链任务"}
             elif event == "result":
                 result = (data or {}).get("result") if isinstance(data, dict) else None
                 if not isinstance(result, dict):
                     result = {}
-                final = {"ok": True, "status": "success", "job_id": job_id, "link_type": link_type, "result": result, "logs": logs}
-                db.update_account_extract(account_id, final)
+                final = {"ok": True, "status": "success", "job_id": job_id, "link_type": link_type, "result": result, "logs": list(logs)}
+                if not db.update_account_extract(account_id, final, expected_run_id=run_id):
+                    return {"ok": False, "status": "stopped", "error": "账号已删除或任务占位已变更，结果未保存"}
                 logger.info("[提链] 成功: %s type=%s job=%s", email, link_type, job_id)
                 return final
             elif event == "error":
@@ -319,26 +340,54 @@ def _run_extract(*, account_id: int, email: str, access_token: str, link_type: s
             "message": reason,
         }
         try:
-            db.update_account_extract(account_id, result)
+            db.update_account_extract(account_id, result, expected_run_id=run_id)
         except Exception:
             logger.exception("[提链] 写入失败状态异常: account_id=%s", account_id)
         logger.exception("[提链] 失败: %s", email)
         return result
     finally:
-        _QUEUE_SLOTS.release()
+        _release_slot(account_id, run_id)
+
+
+
+
+def _release_cancelled(future, account_id, run_id):
+    if not future.cancelled():
+        return
+    try:
+        db.update_account_extract(account_id, {"ok": False, "status": "failed", "error": "任务在执行前取消"}, expected_run_id=run_id)
+    except Exception:
+        logger.exception("取消任务状态写回失败: account_id=%s", account_id)
+    finally:
+        _release_slot(account_id, run_id)
 
 
 def enqueue_account_extract(*, account_id: int, email: str, access_token: str, trigger: str = "manual", link_type: str | None = None, cdk: str | None = None) -> dict:
     if not _QUEUE_SLOTS.acquire(blocking=False):
         return {"accepted": False, "busy": False, "error": "提链队列已满"}
+    claimed = False
+    run_id = uuid.uuid4().hex
+    with _ACTIVE_LOCK:
+        if int(account_id) in _ACTIVE:
+            _QUEUE_SLOTS.release()
+            return {"accepted": False, "busy": True, "error": "该账号已有在途任务"}
+        _ACTIVE[int(account_id)] = run_id
     try:
         lt = _link_type(link_type)
         code = _cdk(cdk)
-        if not db.claim_account_extract(account_id, trigger=trigger, link_type=lt):
-            _QUEUE_SLOTS.release()
+        if not db.claim_account_extract(account_id, trigger=trigger, link_type=lt, run_id=run_id):
+            _release_slot(account_id, run_id)
             return {"accepted": False, "busy": True, "error": "该账号正在提链中"}
-        fut = _EXECUTOR.submit(_run_extract, account_id=account_id, email=email, access_token=access_token, link_type=lt, cdk=code, trigger=trigger)
+        claimed = True
+        fut = _EXECUTOR.submit(_run_extract, account_id=account_id, email=email, access_token=access_token, link_type=lt, cdk=code, trigger=trigger, run_id=run_id)
+        fut.add_done_callback(lambda done: _release_cancelled(done, account_id, run_id))
         return {"accepted": True, "busy": False, "future": fut, "link_type": lt}
     except Exception:
-        _QUEUE_SLOTS.release()
+        try:
+            if claimed:
+                db.update_account_extract(account_id, {"ok": False, "status": "failed", "error": "任务提交失败"}, expected_run_id=run_id)
+        except Exception:
+            logger.exception("任务提交失败后的状态写回异常: account_id=%s", account_id)
+        finally:
+            _release_slot(account_id, run_id)
         raise
