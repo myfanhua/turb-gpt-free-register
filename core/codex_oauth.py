@@ -1357,6 +1357,7 @@ def _do_phone_verification(session: BrowserSession) -> dict:
                         f"[Codex] add-phone/send 未成功 reason={send_reason or 'unknown'}, "
                         f"status={send_resp.status_code}: {send_text[:240]}，换号重试"
                     )
+                    sms_provider.record_failure(activation_id, f"短信发送失败：{send_reason or 'unknown'}，HTTP {send_resp.status_code}")
                     sms_provider.cancel(activation_id, http)
                     _sleep_before_phone_retry(attempt, max_retries)
                     continue
@@ -1372,8 +1373,9 @@ def _do_phone_verification(session: BrowserSession) -> dict:
                         f"wait={_cfg.SMS_CODE_WAIT}s, interval={_cfg.SMS_POLL_INTERVAL}s"
                     )
                     sms_code = sms_provider.wait_for_sms_code(activation_id, http)
-                except sms_provider.SmsCodeTimeout:
+                except sms_provider.SmsCodeTimeout as exc:
                     logger.warning(f"[Codex] 号码 +{phone} 在 {_cfg.SMS_CODE_WAIT}s 内未收到短信，取消换号")
+                    sms_provider.record_failure(activation_id, str(exc))
                     sms_provider.cancel(activation_id, http)
                     _sleep_before_phone_retry(attempt, max_retries)
                     continue
@@ -1394,6 +1396,7 @@ def _do_phone_verification(session: BrowserSession) -> dict:
                         f"[Codex] phone-otp/validate 失败 reason={val_reason}, status={val_resp.status_code}: "
                         f"{val_text[:240]}，换号重试"
                     )
+                    sms_provider.record_failure(activation_id, f"验证码验证失败：{val_reason}，HTTP {val_resp.status_code}")
                     sms_provider.cancel(activation_id, http)
                     _sleep_before_phone_retry(attempt, max_retries)
                     continue
@@ -1410,12 +1413,14 @@ def _do_phone_verification(session: BrowserSession) -> dict:
                 last_err = exc
                 logger.warning(f"[Codex] 接码尝试 {attempt} 失败：{exc}")
                 if activation_id:
+                    sms_provider.record_failure(activation_id, str(exc))
                     sms_provider.cancel(activation_id, http)
                 _sleep_before_phone_retry(attempt, max_retries)
                 continue
-            except Exception:
+            except Exception as exc:
                 if activation_id:
                     try:
+                        sms_provider.record_failure(activation_id, str(exc))
                         sms_provider.cancel(activation_id, http)
                     except Exception:
                         logger.debug("[Codex] 释放中断的手机验证号码失败", exc_info=True)

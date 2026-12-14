@@ -1278,6 +1278,7 @@ def _do_phone_verification_if_present(driver) -> None:
                 logger.warning("[Codex][Browser] 手机验证尝试失败，换号：%s", err_text[:240])
                 if activation_id:
                     try:
+                        sms_provider.record_failure(activation_id, str(exc))
                         sms_provider.cancel(activation_id, http)
                     except Exception:
                         pass

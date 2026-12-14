@@ -13,6 +13,7 @@
     - Tiger SMS：GET handler_api 接口，文档 https://tiger-sms.com/cn/api
     - L：本地 JSON 管理接口，文档 L_API.md
     - H：本地 JSON 管理接口，文档 H_API.md
+    - local：本地号码池，按导入的接码 URL 获取短信
 
 价格相关：每取一个号、收到短信都会计费，所以：
     - 取号后若收不到短信，必须 cancel(8) 释放，避免白扣钱；
@@ -29,6 +30,7 @@ from typing import Callable
 from urllib.parse import urljoin
 
 from curl_cffi.requests import Session as CurlSession
+from curl_cffi.requests.exceptions import ConnectionError as CurlConnectionError, Timeout as CurlTimeout
 
 # 注意：用 `from config import codex` 而不是 `from config.codex import X`，
 # 这样 WebUI 调 config.reload_all() 后，本模块通过 codex.X 读到的是最新值。
@@ -60,6 +62,10 @@ class SmsNoBalanceError(SmsProviderError):
 
 class SmsCodeTimeout(SmsProviderError):
     """单个号等短信超时（OpenAI 没发或没到达）。"""
+
+
+class _LocalSmsTransientError(SmsProviderError):
+    """本地短信接口暂时不可用，不立即淘汰号码。"""
 
 
 def _http() -> CurlSession:
@@ -551,6 +557,12 @@ def acquire_number(
     own_http = http is None
     http = http or _http()
     try:
+        if _provider() == "local":
+            from core import local_sms_pool
+            number = local_sms_pool.acquire()
+            if number is None:
+                raise SmsNoNumbersError("本地号码池暂无可用号码（NO_NUMBERS）")
+            return number
         if _provider() == "tiger":
             service_code = str(service or _cfg.SMS_SERVICE).strip()
             if service_code.lower() in ("openai", "chatgpt"):
@@ -717,10 +729,12 @@ def wait_for_sms_code(
     deadline = started + (max_wait or _cfg.SMS_CODE_WAIT)
     interval = poll_interval or _cfg.SMS_POLL_INTERVAL
     try:
-        provider = _provider()
+        provider = "local" if activation_id.startswith("local:") else _provider()
         total_wait = max_wait or _cfg.SMS_CODE_WAIT
         logger.info(f"[SMS] 等待短信验证码 activation_id={activation_id}，最长 {total_wait}s...")
         round_no = 0
+        local_failures = 0
+        last_local_error = ""
         while time.monotonic() < deadline:
             try:
                 from core.registration_service import check_stop_requested
@@ -738,6 +752,28 @@ def wait_for_sms_code(
                 f"[SMS] 第 {round_no} 轮获取验证码 activation_id={activation_id}，"
                 f"已等 {elapsed}s，剩余约 {remaining_before}s"
             )
+            if provider == "local":
+                try:
+                    code = _fetch_local_code(activation_id, http, deadline=deadline)
+                except SmsCodeTimeout:
+                    break
+                except _LocalSmsTransientError as exc:
+                    local_failures += 1
+                    last_local_error = str(exc)
+                    if local_failures >= 3:
+                        record_failure(activation_id, last_local_error)
+                        raise SmsProviderError(last_local_error) from None
+                    _task_sleep(min(2 ** (local_failures - 1), max(0, deadline - time.monotonic())))
+                    continue
+                if time.monotonic() >= deadline:
+                    break
+                local_failures = 0
+                last_local_error = ""
+                if code and code not in (exclude_codes or ()):
+                    return code
+                _task_sleep(min(interval, max(0, deadline - time.monotonic())))
+                continue
+
             if provider == "l":
                 data = _post_l_json(http, "/api/admin/l/fetch-code", {"id": activation_id})
                 code = str(data.get("code") or "").strip()
@@ -809,6 +845,7 @@ def wait_for_sms_code(
             logger.info(f"[SMS] 第 {round_no} 轮未收到验证码，状态={text}，{interval}s 后重试（剩余 {remaining}s）")
             _task_sleep(interval)
 
+        record_failure(activation_id, "等待短信验证码超时" + (f"；最后错误：{last_local_error}" if last_local_error else ""))
         raise SmsCodeTimeout(f"等待短信超时（>{total_wait}s），activation_id={activation_id}")
     finally:
         if own_http:
@@ -827,6 +864,10 @@ def set_status(activation_id: str, status: int, http: CurlSession | None = None)
         6 = 完成激活
         8 = 取消激活
     """
+    if activation_id.startswith("local:"):
+        if int(status) == 8:
+            record_failure(activation_id, "号码验证取消或中断")
+        return "OK"
     own_http = http is None
     http = http or _http()
     try:
@@ -851,6 +892,8 @@ def set_status(activation_id: str, status: int, http: CurlSession | None = None)
 
 def complete(activation_id: str, http: CurlSession | None = None) -> None:
     """标记激活完成（status=6）。失败只告警不抛，避免影响主流程。"""
+    if activation_id.startswith("local:"):
+        return
     if _provider() == "l":
         logger.info(f"[SMS:L] 已完成 id={activation_id}")
         _ACQUIRED_AT.pop(activation_id, None)
@@ -962,6 +1005,9 @@ def cancel(activation_id: str, http: CurlSession | None = None, background: bool
 
     失败只告警不抛，不影响主流程。
     """
+    if activation_id.startswith("local:"):
+        record_failure(activation_id, "号码验证取消或中断")
+        return
     if _provider() == "tiger":
         args = (activation_id, _cfg.TIGER_SMS_API_BASE, _cfg.TIGER_SMS_API_KEY)
         if background:
@@ -1006,3 +1052,63 @@ def cancel(activation_id: str, http: CurlSession | None = None, background: bool
     )
     t.start()
     logger.debug(f"[SMS] 取消任务已派后台：activation_id={activation_id}")
+
+
+def record_failure(activation_id: str, reason: str) -> None:
+    """只记录本地号池失败，不改变现有供应商的行为。"""
+    if activation_id and activation_id.startswith("local:"):
+        from core import local_sms_pool
+        local_sms_pool.fail(activation_id, reason)
+
+
+def _fetch_local_code(activation_id: str, http, *, deadline: float) -> str:
+    from core import local_sms_pool
+    try:
+        url = local_sms_pool.get_url(activation_id)
+    except ValueError as exc:
+        raise SmsProviderError(str(exc)) from None
+    remaining = deadline - time.monotonic()
+    timeout = min(_cfg.SMS_REQUEST_TIMEOUT, remaining)
+    # curl 会把不足 1ms 的 timeout 截为 0（无限等待）。
+    if timeout < 0.001:
+        raise SmsCodeTimeout("等待短信验证码超时")
+    try:
+        response = http.get(url, allow_redirects=False, timeout=timeout)
+    except (ConnectionError, TimeoutError, CurlConnectionError, CurlTimeout):
+        raise _LocalSmsTransientError("本地短信接口暂时无法连接或请求超时") from None
+    except Exception:
+        reason = "本地短信接口请求失败"
+        record_failure(activation_id, reason)
+        raise SmsProviderError(reason) from None
+    if response.status_code in (408, 429) or 500 <= response.status_code <= 599:
+        raise _LocalSmsTransientError(f"本地短信接口暂时不可用：HTTP {response.status_code}")
+    if response.status_code != 200:
+        reason = f"本地短信接口 HTTP {response.status_code}"
+        record_failure(activation_id, reason)
+        raise SmsProviderError(reason)
+    text = (response.text or "").strip()
+    try:
+        data = json.loads(text)
+    except ValueError:
+        data = text
+    if isinstance(data, dict) and (data.get('success') is False or data.get('status') in ('error', 'failed')):
+        reason = "本地短信接口返回错误"
+        record_failure(activation_id, reason)
+        raise SmsProviderError(reason)
+    return _extract_local_code(data)
+
+
+def _extract_local_code(payload, depth=0) -> str:
+    if depth > 4:
+        return ""
+    if isinstance(payload, dict):
+        # 只检查约定的短信字段，不扫描时间戳、手机号或状态码。
+        for key in ('data', 'code', 'sms', 'text', 'content', 'message', 'msg'):
+            code = _extract_local_code(payload.get(key), depth + 1)
+            if code:
+                return code
+        return ""
+    if isinstance(payload, bool) or not isinstance(payload, (str, int)):
+        return ""
+    match = re.search(r'(?<![0-9])([0-9]{6})(?![0-9])', str(payload))
+    return match.group(1) if match else ""

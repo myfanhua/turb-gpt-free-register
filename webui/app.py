@@ -413,6 +413,12 @@ def create_app(auth_code: str | None = None) -> Flask:
             resp.set_cookie("ui_mode", ui_mode, max_age=60 * 60 * 24 * 365, samesite="Lax")
         return resp
 
+    @app.get("/sms-pool")
+    def local_sms_pool_page():
+        response = make_response(render_template("sms_local_pool.html"))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
     @app.get("/exports")
     def account_export_page():
         response = make_response(render_template("account_export.html"))
@@ -3124,6 +3130,59 @@ def create_app(auth_code: str | None = None) -> Flask:
     @app.get("/api/config")
     def api_config_get():
         return jsonify(config_editor.get_config())
+
+    @app.get("/api/sms/local/pool")
+    def api_local_sms_pool():
+        from core import local_sms_pool
+        try:
+            result = local_sms_pool.list_numbers(request.args.get("status", ""),
+                int(request.args.get("limit", 100)), int(request.args.get("offset", 0)))
+            return jsonify({"ok": True, **result})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.post("/api/sms/local/import")
+    def api_local_sms_import():
+        from core import local_sms_pool
+        data = request.get_json(silent=True)
+        if not isinstance(data, dict):
+            return jsonify({"ok": False, "error": "请提交 JSON 对象"}), 400
+        try:
+            return jsonify({"ok": True, **local_sms_pool.import_numbers(data.get("text"))})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.get("/api/sms/local/export")
+    def api_local_sms_export():
+        from core import local_sms_pool
+        status = request.args.get("status", "")
+        try:
+            chunks = local_sms_pool.export_numbers(status)
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+        return Response(chunks, content_type="text/plain; charset=utf-8", headers={
+            "Content-Disposition": f'attachment; filename="sms-pool-{status or "all"}.txt"',
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
+        })
+
+    @app.post("/api/sms/local/delete")
+    def api_local_sms_delete():
+        from core import local_sms_pool
+        data = request.get_json(silent=True) or {}
+        if data.get("confirm") is not True:
+            return jsonify({"ok": False, "error": "请确认删除选中的号码"}), 400
+        try:
+            return jsonify({"ok": True, "deleted": local_sms_pool.delete_numbers(data.get("ids"))})
+        except ValueError as exc:
+            return jsonify({"ok": False, "error": str(exc)}), 400
+
+    @app.post("/api/sms/local/clear")
+    def api_local_sms_clear():
+        from core import local_sms_pool
+        data = request.get_json(silent=True) or {}
+        if data.get("confirm") != "清空号池":
+            return jsonify({"ok": False, "error": "请输入“清空号池”以确认删除全部号码"}), 400
+        return jsonify({"ok": True, "deleted": local_sms_pool.delete_numbers(clear=True)})
 
     @app.get("/api/sms/tiger/catalog")
     def api_tiger_sms_catalog():

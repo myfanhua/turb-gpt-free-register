@@ -1,0 +1,89 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>本地短信接码号池</title>
+  <style>
+    :root { color-scheme:light; --ink:#25324b; --muted:#8490a5; --line:#e8edf5; --blue:#3f6df6; }
+    * { box-sizing:border-box; }
+    body { margin:0; background:#f5f7fc; color:var(--ink); font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif; }
+    main { max-width:1480px; margin:36px auto; padding:0 32px 32px; }
+    header { display:flex; align-items:center; justify-content:space-between; gap:24px; margin-bottom:28px; }
+    .eyebrow,.section-kicker { font-size:10px; font-weight:700; letter-spacing:1.8px; color:var(--muted); }
+    .eyebrow { color:var(--blue); margin-bottom:7px; }
+    h1 { font-size:27px; letter-spacing:-.6px; margin:0; }
+    h2 { margin:3px 0 0; font-size:18px; }
+    p { margin:8px 0; }
+    header p,.hint { color:var(--muted); font-size:13px; }
+    a { color:var(--blue); text-decoration:none; }
+    .back-link { border:1px solid #dfe6f3; padding:9px 15px; border-radius:10px; background:#fff; white-space:nowrap; font-size:13px; }
+    .pool-stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:18px; margin-bottom:24px; }
+    .stat-card { border:1px solid var(--line); padding:20px 24px; background:#fff; border-radius:14px; box-shadow:0 4px 16px #25324b03; position:relative; }
+    .stat-card::after { content:''; position:absolute; right:24px; top:24px; width:8px; height:8px; border-radius:50%; background:#8ca0cb; }
+    .stat-card span,.stat-card small { display:block; color:var(--muted); font-size:12px; }
+    .stat-card strong { font-size:32px; line-height:1.5; letter-spacing:-1px; font-variant-numeric:tabular-nums; }
+    .stat-unused strong { color:#22a87a; }.stat-unused::after { background:#22a87a; }
+    .stat-used strong { color:var(--blue); }.stat-used::after { background:var(--blue); }
+    .stat-error strong { color:#e18355; }.stat-error::after { background:#e18355; }
+    .pool-workspace { display:grid; grid-template-columns:320px minmax(0,1fr); align-items:start; gap:24px; }
+    section { background:#fff; border:1px solid var(--line); border-radius:14px; min-width:0; box-shadow:0 4px 16px #25324b03; }
+    .import-card { padding:24px; }.list-card { overflow:hidden; }
+    .field-label { display:block; margin:22px 0 9px; font-size:12px; font-weight:600; }
+    textarea,input,select,button { font:inherit; }
+    textarea { display:block; width:100%; min-height:210px; resize:vertical; padding:13px; border:1px solid #e0e6f1; border-radius:9px; background:#fbfcff; color:var(--ink); font:12px/1.9 ui-monospace,SFMono-Regular,monospace; }
+    textarea::placeholder { color:#a4afc1; }
+    .file-picker { display:flex; justify-content:space-between; flex-wrap:wrap; gap:6px; align-items:center; border:1px dashed #d8e1f3; border-radius:9px; padding:12px; margin:13px 0; color:var(--blue); font-size:12px; cursor:pointer; }
+    .file-picker input { width:100%; font-size:11px; color:var(--muted); }.file-picker span { color:var(--muted); font-size:10px; }
+    .btn { display:inline-flex; align-items:center; justify-content:center; gap:6px; background:#fff; border:1px solid #dfe5f0; border-radius:8px; padding:8px 13px; color:#5c6b85; font-size:12px; font-weight:500; cursor:pointer; white-space:nowrap; }
+    .btn:hover { background:#f5f8ff; border-color:#b7c8f8; }.btn.primary { color:#fff; background:var(--blue); border-color:var(--blue); box-shadow:0 4px 8px #3f6df61a; }
+    .full-width { width:100%; }.btn:disabled { opacity:.45; cursor:not-allowed; }.btn.danger-quiet { color:#d36565; border-color:#f1dddd; }.btn.danger-quiet:hover { background:#fff5f5; }
+    .import-notes { margin-top:24px; border-top:1px solid var(--line); padding-top:16px; color:var(--muted); font-size:11px; line-height:1.9; }.import-notes strong { color:#67758c; font-size:12px; }
+    code { font:11px ui-monospace,monospace; color:#6376a2; }
+    .section-heading { display:flex; align-items:center; justify-content:space-between; padding:24px 24px 18px; }
+    .pool-toolbar { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:0 24px 20px; flex-wrap:wrap; }
+    .filter-label { font-size:12px; color:#738099; display:flex; align-items:center; gap:12px; }
+    select { border:1px solid #dfe5f0; padding:8px 28px 8px 12px; border-radius:8px; color:var(--ink); background:#fff; font-size:12px; }
+    .selection-toolbar { display:flex; justify-content:space-between; align-items:center; padding:11px 24px; background:#fafbfe; border-top:1px solid var(--line); border-bottom:1px solid var(--line); gap:12px; font-size:11px; color:var(--muted); }
+    .selection-toolbar>div { display:flex; gap:8px; }
+    #localSmsMessage { padding:11px 14px; margin:14px 24px; background:#f0f5ff; color:#5c76b8; border:1px solid #e3ebff; border-radius:8px; font-size:12px; white-space:pre-wrap; overflow-wrap:anywhere; }
+    #localSmsMessage[data-tone=error] { background:#fff4f4; color:#c45f5f; border-color:#f8dfdf; }#localSmsMessage[data-tone=success] { background:#effaf5; color:#34946d; border-color:#dbf2e6; }
+    .pool-table-wrap { width:100%; overflow:auto; min-height:340px; max-height:620px; }.pool-table-wrap[aria-busy=true] { opacity:.55; }
+    table { width:100%; border-collapse:collapse; text-align:left; font-size:12px; min-width:680px; }
+    th,td { padding:15px 16px; border-bottom:1px solid #f0f3f8; vertical-align:middle; }th { background:#fff; color:#9aa5b7; font-size:11px; font-weight:500; position:sticky; top:0; z-index:1; white-space:nowrap; }
+    tbody tr:hover { background:#fbfcff; }.check-cell { width:40px; padding-left:24px; }input[type=checkbox] { accent-color:var(--blue); width:14px; height:14px; cursor:pointer; }
+    .phone-cell { font:12px ui-monospace,monospace; font-weight:600; color:#4e5d78; white-space:nowrap; }.reason-cell { max-width:270px; overflow-wrap:anywhere; color:#9aa5b7; }.time-cell { color:#9aa5b7; font-size:11px; white-space:nowrap; }
+    .status-badge { display:inline-block; padding:3px 9px; border-radius:5px; font-size:10px; white-space:nowrap; }.status-unused { background:#eaf8f1; color:#38a875; }.status-used { background:#edf2ff; color:#6685d7; }.status-error { background:#fff1e8; color:#dd9463; }
+    .empty-state { text-align:center; padding:60px 20px; color:#a0acbf; font-size:12px; }.empty-state span { font-size:32px; display:block; margin-bottom:12px; }.empty-state strong { display:block; font-size:13px; font-weight:500; }
+    .pool-pagination { display:flex; justify-content:space-between; align-items:center; gap:12px; padding:17px 24px; border-top:1px solid var(--line); color:var(--muted); font-size:11px; }.pool-pagination>div { display:flex; gap:8px; }
+    .security-note { font-size:10px; line-height:1.8; color:#9aa5b7; padding:0 24px 18px; margin:0; }
+    a:focus-visible,button:focus-visible,textarea:focus-visible,input:focus-visible,select:focus-visible { outline:3px solid #b5c8ff; outline-offset:3px; }
+    @media(max-width:1100px) { .pool-workspace { grid-template-columns:1fr; }.import-card { max-width:100%; }textarea { min-height:150px; }.import-notes { margin-top:16px; } }
+    @media(max-width:600px) { main { padding:0 14px 20px; margin:22px auto; }header { align-items:flex-start; gap:12px; }h1 { font-size:21px; }.back-link { font-size:11px; padding:7px 10px; }.pool-stats { grid-template-columns:repeat(2,minmax(0,1fr)); gap:12px; }.stat-card { padding:15px 18px; }.stat-card strong { font-size:27px; }.stat-card::after { right:18px; top:20px; }.pool-workspace { gap:18px; }.section-heading { padding:18px; }.pool-toolbar { padding:0 18px 18px; }.selection-toolbar { padding:12px 18px; flex-wrap:wrap; }.pool-pagination { padding:14px 18px; flex-wrap:wrap; }.security-note { padding:0 18px 18px; } }
+  </style>
+</head>
+<body>
+<main>
+  <header>
+    <div><div class="eyebrow">LOCAL SMS · 本地资源</div><h1>本地短信接码号池</h1><p>管理号码库存，让每一次分配都有迹可循。</p></div>
+    <a href="/" class="back-link">← 返回控制台</a>
+  </header>
+  <div id="localSmsPoolManager"></div>
+  <noscript>请启用 JavaScript 后管理号码池。</noscript>
+</main>
+<script>
+function esc(value) {
+  return String(value ?? '').replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;');
+}
+async function api(url, options) {
+  const response = await fetch(url, {credentials: 'same-origin', ...options});
+  const data = await response.json().catch(() => { throw new Error('服务器响应无效，请刷新或重新登录'); });
+  if (!response.ok || !data || data.ok !== true) throw new Error(data?.error || ('HTTP ' + response.status));
+  return data;
+}
+{% include "sms_local_pool.js" %}
+document.getElementById('localSmsPoolManager').innerHTML = renderLocalSmsPoolTools();
+loadLocalSmsPool(0);
+</script>
+</body>
+</html>

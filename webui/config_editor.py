@@ -780,7 +780,10 @@ EDITABLE_FIELDS = [
 
     {
         "key": "SMS_PROVIDER", "file": "codex.py", "type": "str", "group": "接码平台",
-        "label": "接码通道", "help": "grizzly / smsbower / tiger / l / h；tiger 使用 Tiger SMS API；smsbower 使用 SMSBower handler_api，l/h 使用本地取号服务",
+        "choices": [{"value": key, "label": label} for key, label in (
+            ("grizzly", "GrizzlySMS"), ("smsbower", "SMSBower"), ("tiger", "Tiger SMS"),
+            ("l", "L 接码"), ("h", "H 接码"), ("local", "本地号码池"))],
+        "label": "接码通道", "help": "grizzly / smsbower / tiger / l / h / local（本地号码池）；tiger 使用 Tiger SMS API；smsbower 使用 SMSBower handler_api，l/h 使用本地取号服务",
     },
     {
         "key": "SMS_COUNTRY", "file": "codex.py", "type": "str", "group": "接码平台",

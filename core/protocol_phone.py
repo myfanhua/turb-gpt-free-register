@@ -107,6 +107,7 @@ def verify_registration_phone(session) -> dict:
             activation_id = None
             verified = False
             retry = False
+            failure_reason = "号码验证取消或中断"
             try:
                 auth._check_stop_requested()
                 activation_id, phone = sms_provider.acquire_number(http)
@@ -141,11 +142,13 @@ def verify_registration_phone(session) -> dict:
                 raise
             except sms_provider.SmsNoBalanceError:
                 raise
-            except (sms_provider.SmsCodeTimeout, sms_provider.SmsNoNumbersError):
+            except (sms_provider.SmsCodeTimeout, sms_provider.SmsNoNumbersError) as exc:
+                failure_reason = str(exc)
                 retry = True
                 if attempt == attempts:
                     raise
             except Exception as exc:
+                failure_reason = str(exc)
                 response = getattr(exc, 'response', None)
                 status = getattr(response, 'status_code', None)
                 code = auth._extract_error_code(response) if response is not None else ''
@@ -154,6 +157,7 @@ def verify_registration_phone(session) -> dict:
                     raise
             finally:
                 if activation_id and not verified:
+                    sms_provider.record_failure(activation_id, failure_reason)
                     _cancel(activation_id, http)
             if retry:
                 auth._interruptible_sleep(3.0)
