@@ -21,6 +21,7 @@ EXPLICIT_EMPTY_LIST_KEYS = {
 }
 EXPLICIT_EMPTY_STRING_KEYS = {
     "GENERIC_API_PROXY",
+    "SMS_COUNTRY",
 }
 
 
@@ -783,7 +784,7 @@ EDITABLE_FIELDS = [
     },
     {
         "key": "SMS_COUNTRY", "file": "codex.py", "type": "str", "group": "接码平台",
-        "label": "国家代码", "help": "传给接码平台的 country；SMSBower 按其国家表填写，GrizzlySMS 常用美国=187；H 通道作为 H_API.md 的 country",
+        "label": "国家代码", "help": "传给接码平台的 country；SMSBower 按其国家表填写，GrizzlySMS 常用美国=187；H 通道留空不限国家（随机国家）",
     },
     {
         "key": "SMS_SERVICE", "file": "codex.py", "type": "str", "group": "接码平台",
@@ -791,7 +792,7 @@ EDITABLE_FIELDS = [
     },
     {
         "key": "SMS_MAX_PRICE", "file": "codex.py", "type": "str", "group": "接码平台",
-        "label": "最高号码价格", "help": "透传给接码平台的 maxPrice；留空不限。Tiger SMS 单位 USD，必须大于0，取号严格携带上限，不自动加价；也可在 Tiger SMS 面板设置。SMSBower 可用它筛选价格/号码等级",
+        "label": "最高号码价格", "help": "透传给接码平台的 maxPrice；H 单位元，留空或0不限价，新号和优先复用接口均传上限，同号再取沿用原记录上限。Tiger SMS 单位 USD，留空不限，填写时必须大于0，不自动加价。SMSBower 可用它筛选价格/号码等级",
     },
     {
         "key": "SMS_MAX_RETRIES", "file": "codex.py", "type": "int", "group": "接码平台",
@@ -869,7 +870,7 @@ EDITABLE_FIELDS = [
     },
     {
         "key": "H_PHONE_PREFIX", "file": "codex.py", "type": "str", "group": "接码平台",
-        "label": "H 号码前缀", "help": "H 返回号码不含国家码时填写，例如美国 10 位本地号填 1；留空则不补",
+        "label": "H 号码前缀", "help": "限定国家且返回号码不含国家码时填写，例如美国 10 位本地号填 1；国家不限时忽略此前缀，使用 H 返回的完整国际号码",
     },
     {
         "key": "H_PHONE_ACQUIRE_MODE", "file": "codex.py", "type": "str", "group": "接码平台",

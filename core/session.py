@@ -26,6 +26,22 @@ from config import (
 logger = logging.getLogger(__name__)
 _GEO_CACHE: dict[str, dict] = {}
 _GEO_CACHE_LOCK = threading.Lock()
+_SOCKS_CONNECT_MAX_ATTEMPTS = 5
+
+
+def _is_unconnected_socks_failure(exc: Exception) -> bool:
+    from core.registration_service import StopRequested
+    from core.codex_retry_service import CodexRetryStopped
+    if isinstance(exc, (StopRequested, CodexRetryStopped, TypeError, ValueError)):
+        return False
+    if getattr(exc, 'response', None) is not None:
+        return False
+    text = re.sub(r'\s+', '', str(exc))
+    return all(marker in text for marker in (
+        'kind:ProxyConnect', 'Some(Socks(GeneralSocksServerFailure))', 'connect_info:None',
+    ))
+
+
 _CF_COOKIE_NAMES = ("cf_clearance", "__cf_bm", "__cfseq", "cf_chl_rc_i", "cf_chl_rc_ni", "cf_chl_rc_m")
 _COUNTRY_NAME_TO_CODE = {
     "JAPAN": "JP", "CHINA": "CN", "UNITED STATES": "US", "UNITED STATES OF AMERICA": "US",
@@ -887,13 +903,34 @@ class BrowserSession:
         logger.warning("[熔断] 当前会话收到 HTTP %s，进入冷却 %ss，停止后续请求：%s", status, min(cool_down, 3600), url)
         return resp
 
+    def _request_with_socks_connect_retry(self, method: str, url: str, headers, **kwargs):
+        for attempt in range(1, _SOCKS_CONNECT_MAX_ATTEMPTS + 1):
+            if attempt > 1:
+                from core.task_control import check_stop_requested
+                check_stop_requested()
+                self._raise_if_circuit_open()
+            try:
+                return getattr(self.session, method)(url, headers=headers, **kwargs)
+            except Exception as exc:
+                if not _is_unconnected_socks_failure(exc):
+                    raise
+                if attempt >= _SOCKS_CONNECT_MAX_ATTEMPTS:
+                    # 原异常保留；上层注册/Codex 重试器不得再乘一轮次数。
+                    exc._socks_connect_retry_exhausted = True
+                    raise
+                backoff = float(2 ** (attempt - 1))
+                logger.warning('[代理重试] SOCKS 连接失败 %s %s (%s/%s)，保留原会话，%.1fs 后重试',
+                               method.upper(), urlparse(url).hostname, attempt, _SOCKS_CONNECT_MAX_ATTEMPTS, backoff)
+                from core.openai_auth import _interruptible_sleep
+                _interruptible_sleep(backoff)
+
     def get(self, url: str, headers: dict = None, **kwargs):
         """发送 GET 请求"""
         from core.task_control import check_stop_requested
         check_stop_requested()
         self._raise_if_circuit_open()
         headers = self._attach_openai_target_headers_for_url(url, headers)
-        resp = self.session.get(url, headers=headers, **kwargs)
+        resp = self._request_with_socks_connect_retry('get', url, headers, **kwargs)
         return self._observe_response_for_circuit_breaker(resp, url)
 
     def post(self, url: str, headers: dict = None, **kwargs):
@@ -902,5 +939,5 @@ class BrowserSession:
         check_stop_requested()
         self._raise_if_circuit_open()
         headers = self._attach_openai_target_headers_for_url(url, headers)
-        resp = self.session.post(url, headers=headers, **kwargs)
+        resp = self._request_with_socks_connect_retry('post', url, headers, **kwargs)
         return self._observe_response_for_circuit_breaker(resp, url)

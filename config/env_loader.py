@@ -20,7 +20,7 @@ _LOADED = False
 # 例如 WebUI 清空代理池后会写入 PROXY_POOL="" / PROXY_POOL="[]"，不能再回退到源码默认本地代理。
 EXPLICIT_EMPTY_LIST_ENV_KEYS = {"PROXY_POOL", "PLAN_CHECK_PROXY"}
 # 这些字符串配置的空值具有明确语义，不能回退到源码默认值。
-EXPLICIT_EMPTY_STRING_ENV_KEYS = {"GENERIC_API_PROXY"}
+EXPLICIT_EMPTY_STRING_ENV_KEYS = {"GENERIC_API_PROXY", "SMS_COUNTRY"}
 
 # 统一管理：env key -> 说明（.env.example 用）
 SECRET_ENV_KEYS: dict[str, str] = {

@@ -182,7 +182,8 @@ def _proxy_retry_config() -> tuple[int, float]:
 def _is_transient_network_error(exc: Exception) -> bool:
     """识别可重试的临时性网络错误（TLS / 连接超时 / 连接重置 / 代理拒绝）。"""
     from core.registration_service import StopRequested
-    if isinstance(exc, (StopRequested, TypeError, ValueError)):
+    from core.codex_retry_service import CodexRetryStopped
+    if isinstance(exc, (StopRequested, CodexRetryStopped, TypeError, ValueError)) or getattr(exc, '_socks_connect_retry_exhausted', False):
         return False
     name = type(exc).__name__
     msg = str(exc).lower()
@@ -210,7 +211,8 @@ def _is_transient_network_error(exc: Exception) -> bool:
 def _is_retryable_authorize_error(exc: Exception) -> bool:
     """authorize 导航的 403/429/5xx 可在同一会话内复用新 CF Cookie 重试。"""
     from core.registration_service import StopRequested
-    if isinstance(exc, StopRequested):
+    from core.codex_retry_service import CodexRetryStopped
+    if isinstance(exc, (StopRequested, CodexRetryStopped, TypeError, ValueError)) or getattr(exc, '_socks_connect_retry_exhausted', False):
         return False
     response = getattr(exc, "response", None)
     try:
