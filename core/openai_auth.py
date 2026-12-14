@@ -6,6 +6,7 @@ OpenAI Auth 模块
 """
 import json
 import logging
+import math
 import random
 import secrets
 import time
@@ -166,15 +167,22 @@ def parse_auth_step_response(resp, step: str, *, accepted_statuses=(200,)) -> di
 
 def _proxy_retry_config() -> tuple[int, float]:
     """读取可热加载的代理网络重试配置，并约束异常配置值。"""
-    attempts = max(1, int(getattr(_protocol_cfg, "OPENAI_PROXY_RETRY_MAX_ATTEMPTS", 3)))
-    delay = max(0.0, float(getattr(_protocol_cfg, "OPENAI_PROXY_RETRY_DELAY", 1.0)))
+    try:
+        attempts = max(1, int(getattr(_protocol_cfg, "OPENAI_PROXY_RETRY_MAX_ATTEMPTS", 3)))
+    except (TypeError, ValueError, OverflowError):
+        attempts = 3
+    try:
+        delay = float(getattr(_protocol_cfg, "OPENAI_PROXY_RETRY_DELAY", 1.0))
+    except (TypeError, ValueError, OverflowError):
+        delay = 1.0
+    delay = max(0.0, delay) if math.isfinite(delay) else 1.0
     return attempts, delay
 
 
 def _is_transient_network_error(exc: Exception) -> bool:
     """识别可重试的临时性网络错误（TLS / 连接超时 / 连接重置 / 代理拒绝）。"""
     from core.registration_service import StopRequested
-    if isinstance(exc, StopRequested):
+    if isinstance(exc, (StopRequested, TypeError, ValueError)):
         return False
     name = type(exc).__name__
     msg = str(exc).lower()
@@ -186,6 +194,8 @@ def _is_transient_network_error(exc: Exception) -> bool:
         "tls connect",
         "ssl",
         "connection reset",
+        "broken pipe",
+        "brokenpipe",
         "connection refused",
         "timed out",
         "proxy",
@@ -253,21 +263,26 @@ def _interruptible_sleep(seconds: float, interval: float = 0.25) -> None:
         time.sleep(min(max(0.01, interval), remaining))
 
 
-def _request_with_proxy_retry(session: BrowserSession, label: str, fn):
+def _request_with_proxy_retry(session: BrowserSession, label: str, fn, *, retry_http: bool = True):
     """对代理/TLS/超时及可恢复 HTTP 错误进行有限指数退避重试。"""
     max_attempts, retry_delay = _proxy_retry_config()
+    if not retry_http:
+        max_attempts = min(max_attempts, 3)
     last_exc: Exception | None = None
     for attempt in range(1, max_attempts + 1):
         _check_stop_requested()
         try:
             response = fn()
-            response.raise_for_status()
+            if retry_http:
+                response.raise_for_status()
             if attempt > 1:
                 logger.info("[%s] 代理链路重试成功 (%s/%s)", label, attempt, max_attempts)
             return response
         except Exception as exc:
             last_exc = exc
-            if not _is_retryable_authorize_error(exc) or attempt >= max_attempts:
+            retryable = (_is_retryable_authorize_error(exc) if retry_http else
+                         _exception_http_status(exc) == 0 and _is_transient_network_error(exc))
+            if not retryable or attempt >= max_attempts:
                 raise
             _reset_retryable_circuit(session)
             backoff = retry_delay * (2 ** (attempt - 1))
@@ -863,7 +878,11 @@ def validate_email_otp(session: BrowserSession, code: str, sentinel_header: str 
     body = json.dumps({"code": code})
 
     logger.info("[步骤10] 提交邮箱验证码（验证码已隐藏）")
-    resp = session.post(url, headers=headers, data=body)
+    # 只重试传输异常；HTTP/业务拒绝仍交给下方原有分类，不重跑注册。
+    resp = _request_with_proxy_retry(
+        session, "步骤10:邮箱验证码", lambda: session.post(url, headers=headers, data=body),
+        retry_http=False,
+    )
 
     err_code = _extract_error_code(resp)
     if err_code in {"wrong_email_otp_code", "invalid_email_otp_code", "expired_email_otp_code",
