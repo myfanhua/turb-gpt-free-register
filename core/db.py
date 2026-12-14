@@ -194,6 +194,7 @@ def _ensure_sqlite() -> None:
                     id INTEGER PRIMARY KEY AUTOINCREMENT, batch_id INTEGER NOT NULL,
                     account_id INTEGER NOT NULL, email TEXT NOT NULL COLLATE NOCASE,
                     status TEXT NOT NULL, created_at TEXT NOT NULL, completed_at TEXT,
+                    reason TEXT NOT NULL DEFAULT '',
                     UNIQUE(batch_id,email)
                 );
                 CREATE UNIQUE INDEX IF NOT EXISTS idx_codex_batch_attempts_email
@@ -202,6 +203,8 @@ def _ensure_sqlite() -> None:
                     ON codex_batch_attempts(batch_id,status);
                 CREATE INDEX IF NOT EXISTS idx_codex_batch_attempts_batch
                     ON codex_batch_attempts(batch_id,id);
+                CREATE INDEX IF NOT EXISTS idx_codex_batch_attempts_failed
+                    ON codex_batch_attempts(batch_id,id) WHERE status NOT IN ('success','running');
                 CREATE TABLE IF NOT EXISTS storage_meta (
                     key TEXT PRIMARY KEY,
                     value TEXT NOT NULL
@@ -215,6 +218,13 @@ def _ensure_sqlite() -> None:
                 for column in ("date_from", "date_to"):
                     if column not in columns:
                         conn.execute(f"ALTER TABLE codex_batches ADD COLUMN {column} TEXT")
+            attempt_columns = {row[1] for row in conn.execute("PRAGMA table_info(codex_batch_attempts)")}
+            if "reason" not in attempt_columns:
+                if not conn.in_transaction:
+                    conn.execute("BEGIN IMMEDIATE")
+                attempt_columns = {row[1] for row in conn.execute("PRAGMA table_info(codex_batch_attempts)")}
+                if "reason" not in attempt_columns:
+                    conn.execute("ALTER TABLE codex_batch_attempts ADD COLUMN reason TEXT NOT NULL DEFAULT ''")
             for table in {"accounts", "email_pool", "registration_jobs"}:
                 conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_status ON {table}(status, id DESC)")
                 conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{table}_archived ON {table}(archived, id DESC)")

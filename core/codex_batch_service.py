@@ -26,7 +26,7 @@ def ensure_schema():
 
 def _recover():
     with closing(_connect()) as conn, conn:
-        conn.execute("UPDATE codex_batch_attempts SET status='interrupted',completed_at=? "
+        conn.execute("UPDATE codex_batch_attempts SET status='interrupted',reason='服务重启或调度中断，未收到账号结果',completed_at=? "
                      "WHERE status='running'", (db._now(),))
         conn.execute("UPDATE codex_batches SET status='interrupted',completed_at=?,reason=? "
                      "WHERE status IN ('running','stopping')", (db._now(), '服务重启，批次中断；邮箱记录已保留'))
@@ -85,7 +85,18 @@ def delete_batch(batch_id):
         return True
 
 
-def get_batch(batch_id, *, after=0, limit=100):
+def _attempt_filter(status_filter):
+    if status_filter == 'all':
+        return ''
+    if status_filter == 'success':
+        return " AND status='success'"
+    if status_filter == 'failed':
+        return " AND status NOT IN ('success','running')"
+    raise ValueError('结果筛选必须为 all、success 或 failed')
+
+
+def get_batch(batch_id, *, after=0, limit=100, status_filter='all'):
+    condition = _attempt_filter(status_filter)
     ensure_schema()
     with closing(_connect()) as conn, conn:
         conn.execute('BEGIN')
@@ -98,19 +109,29 @@ def get_batch(batch_id, *, after=0, limit=100):
                       attempted_count=sum(counts.values()),
                       failed_count=sum(v for k, v in counts.items() if k not in ('success', 'running')))
         result['attempts'] = [dict(r) for r in conn.execute(
-            'SELECT id,account_id,email,status,created_at,completed_at FROM codex_batch_attempts '
-            'WHERE batch_id=? AND id>? ORDER BY id LIMIT ?', (batch_id, after, limit))]
+            'SELECT id,account_id,email,status,reason,created_at,completed_at FROM codex_batch_attempts '
+            'WHERE batch_id=? AND id>?' + condition + ' ORDER BY id LIMIT ?', (batch_id, after, limit))]
+        result['filtered_count'] = (result['success_count'] if status_filter == 'success' else
+                                    result['failed_count'] if status_filter == 'failed' else result['attempted_count'])
         return result
 
 
-def email_list(batch_id):
-    with closing(_connect()) as conn:
-        return '\n'.join(r[0] for r in conn.execute(
-            'SELECT email FROM codex_batch_attempts WHERE batch_id=? ORDER BY id', (batch_id,)))
-
-
-def stop(batch_id):
+def email_list(batch_id, *, status_filter='all', require_batch=False):
+    condition = _attempt_filter(status_filter)
     with closing(_connect()) as conn, conn:
+        conn.execute('BEGIN')
+        # 下载的存在性检查和邮箱读取必须使用同一快照，不能先查完整详情再重开连接。
+        if require_batch and conn.execute('SELECT 1 FROM codex_batches WHERE id=?', (batch_id,)).fetchone() is None:
+            raise LookupError('批次不存在')
+        return '\n'.join(r[0] for r in conn.execute(
+            'SELECT email FROM codex_batch_attempts WHERE batch_id=?' + condition + ' ORDER BY id', (batch_id,)))
+
+
+def stop(batch_id, *, require_batch=False):
+    with closing(_connect()) as conn, conn:
+        conn.execute('BEGIN IMMEDIATE')
+        if require_batch and conn.execute('SELECT 1 FROM codex_batches WHERE id=?', (batch_id,)).fetchone() is None:
+            raise LookupError('批次不存在')
         return bool(conn.execute("UPDATE codex_batches SET status='stopping' WHERE id=? AND status IN ('running','stopping')",
                                  (batch_id,)).rowcount)
 
@@ -124,7 +145,7 @@ def _status(batch_id):
 def _finish(batch_id, status, reason):
     with closing(_connect()) as conn, conn:
         # worker 已全部退出；写回异常留下的在途明细与批次终态同事务收尾。
-        conn.execute("UPDATE codex_batch_attempts SET status='interrupted',completed_at=? "
+        conn.execute("UPDATE codex_batch_attempts SET status='interrupted',reason='调度收尾时未收到账号结果',completed_at=? "
                      "WHERE batch_id=? AND status='running'", (db._now(), batch_id))
         # 停止请求先落库时，完成动作不能再把该批显示成成功。
         conn.execute("UPDATE codex_batches SET status=CASE WHEN status='stopping' THEN 'stopped' ELSE ? END,"
@@ -194,10 +215,18 @@ def _claim(batch, account):
                                  "VALUES(?,?,?,'running',?)", (batch_id, account['id'], account['email'], db._now())).rowcount)
 
 
-def _complete(batch_id, email, status):
+def _complete(batch_id, email, status, reason=''):
     with closing(_connect()) as conn, conn:
-        conn.execute("UPDATE codex_batch_attempts SET status=?,completed_at=? WHERE batch_id=? AND email=? AND status='running'",
-                     (status, db._now(), batch_id, email))
+        conn.execute("UPDATE codex_batch_attempts SET status=?,reason=?,completed_at=? WHERE batch_id=? AND email=? AND status='running'",
+                     (status, str(reason or '')[:2000], db._now(), batch_id, email))
+
+
+def _attempt_result(result):
+    if result.get('ok'):
+        return 'success', ''
+    status = 'stopped' if result.get('status') == 'stopped' else 'failed'
+    reason = result.get('message') or result.get('error') or ('用户手动停止' if status == 'stopped' else '授权未完成，未返回具体原因')
+    return status, reason
 
 
 def _run(batch, lease):
@@ -242,9 +271,14 @@ def _run(batch, lease):
                             future = pool.submit(retry.run_worker, email, reservation=token,
                                                  batch_label=f'目标批次 #{batch_id}', reload_config=False)
                             pending[future] = (email, token)
-                        except Exception:
-                            retry.fail_submission(email, token, '批次提交失败')
-                            _complete(batch_id, email, 'failed')
+                        except Exception as exc:
+                            submission_reason = f'批次提交失败：{type(exc).__name__}: {exc}'
+                            try:
+                                retry.fail_submission(email, token, submission_reason)
+                            except Exception:
+                                logger.exception('Codex 批次 #%s 提交失败后的账号状态写回失败，仍保存批次原因', batch_id)
+                                retry.release(email, token)
+                            _complete(batch_id, email, 'failed', submission_reason)
                             raise
                         stopping = _status(batch_id) != 'running'
                     if not pending:
@@ -258,11 +292,12 @@ def _run(batch, lease):
                         email, token = pending[future]
                         try:
                             result = future.result()
-                            status = 'success' if result.get('ok') else ('stopped' if result.get('status') == 'stopped' else 'failed')
-                        except Exception:
+                            status, attempt_reason = _attempt_result(result)
+                        except Exception as exc:
                             logger.exception('Codex 批次 #%s 账号执行异常', batch_id)
                             status = 'failed'
-                        _complete(batch_id, email, status)
+                            attempt_reason = f'{type(exc).__name__}: {exc}'
+                        _complete(batch_id, email, status, attempt_reason)
                         pending.pop(future)
                         success += status == 'success'
             finally:
@@ -272,11 +307,12 @@ def _run(batch, lease):
                 for future, (email, token) in pending.items():
                     try:
                         result = future.result()
-                        status = 'success' if result.get('ok') else 'stopped'
-                    except Exception:
+                        status, attempt_reason = _attempt_result(result)
+                    except Exception as exc:
                         status = 'failed'
+                        attempt_reason = f'{type(exc).__name__}: {exc}'
                     try:
-                        _complete(batch_id, email, status)
+                        _complete(batch_id, email, status, attempt_reason)
                     except Exception:
                         logger.exception('Codex 批次 #%s 明细写回失败，将标记中断', batch_id)
         _finish(batch_id, terminal, reason)

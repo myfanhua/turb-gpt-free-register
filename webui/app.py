@@ -472,7 +472,11 @@ def create_app(auth_code: str | None = None) -> Flask:
             limit = max(1, min(200, int(request.args.get("limit", 100))))
         except (TypeError, ValueError):
             return jsonify({"error": "分页参数必须为整数"}), 400
-        batch = codex_batch_service.get_batch(batch_id, after=after, limit=limit)
+        try:
+            batch = codex_batch_service.get_batch(batch_id, after=after, limit=limit,
+                                                   status_filter=request.args.get('status', 'all'))
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
         if batch is None:
             return jsonify({"error": "批次不存在"}), 404
         return jsonify(batch)
@@ -489,16 +493,22 @@ def create_app(auth_code: str | None = None) -> Flask:
 
     @app.post("/api/codex/batches/<int:batch_id>/stop")
     def api_codex_batch_stop(batch_id):
-        if codex_batch_service.get_batch(batch_id) is None:
-            return jsonify({"error": "批次不存在"}), 404
-        accepted = codex_batch_service.stop(batch_id)
+        try:
+            accepted = codex_batch_service.stop(batch_id, require_batch=True)
+        except LookupError as exc:
+            return jsonify({"error": str(exc)}), 404
         return jsonify({"ok": True, "message": "已请求停止，等待在途任务退出" if accepted else "批次已结束"})
 
     @app.get("/api/codex/batches/<int:batch_id>/emails")
     def api_codex_batch_emails(batch_id):
-        if codex_batch_service.get_batch(batch_id) is None:
-            return jsonify({"error": "批次不存在"}), 404
-        response = make_response(codex_batch_service.email_list(batch_id))
+        try:
+            emails = codex_batch_service.email_list(batch_id, status_filter=request.args.get('status', 'all'),
+                                                     require_batch=True)
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except LookupError as exc:
+            return jsonify({"error": str(exc)}), 404
+        response = make_response(emails)
         response.headers["Content-Type"] = "text/plain; charset=utf-8"
         response.headers["Content-Disposition"] = f'attachment; filename="codex-batch-{batch_id}-emails.txt"'
         response.headers["Cache-Control"] = "no-store"

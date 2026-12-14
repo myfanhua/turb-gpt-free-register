@@ -12,6 +12,7 @@
 .calendar-heading{font-weight:600;margin-bottom:8px}.calendar-controls{display:flex;align-items:center;justify-content:space-between;gap:4px}.calendar-controls input{width:76px;min-width:0}.calendar-controls select{width:76px;padding:6px 2px}.calendar-controls button{padding:6px;background:#f1f5f9;color:#334155}
 .calendar-grid{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:3px;margin-top:10px;text-align:center}.calendar-grid .weekday{font-size:12px;color:#64748b}.calendar-grid button{padding:6px 0;font-size:13px;font-weight:400;background:#f8fafc;color:#334155}.calendar-grid button[aria-current=date]{box-shadow:inset 0 0 0 1px #60a5fa}.calendar-grid button[aria-pressed=true]{background:#2563eb;color:white}
 .calendar-actions{display:flex;justify-content:space-between;gap:6px;margin-top:12px}.calendar-actions button{padding:5px 8px;font-size:13px}
+#rows td:nth-child(3){white-space:pre-wrap;min-width:220px;max-width:420px;overflow-wrap:anywhere}
 </style>
 </head>
 <body><main>
@@ -46,7 +47,9 @@
 <div id="deleteConfirmation" hidden role="group" aria-labelledby="deleteWarning"><p id="deleteWarning"></p><button id="confirmDelete" type="button">确认删除</button> <button id="cancelDelete" type="button">取消</button></div>
 <p class="hint">历史批次可分页查看、下载邮箱名单。删除仅移除本批记录和邮箱明细，不影响账号、凭据及曾成功标记；删除后不能恢复。</p>
 <p class="hint">停止后不再补位；在途网络请求退出可能需要等待。邮箱名单持久化保存，包含成功、失败、停止和中断的尝试，不含密码或 Token。服务重启后批次标记中断，不会自动重跑。</p>
-<div class="table"><table><thead><tr><th>邮箱</th><th>结果</th><th>开始时间</th><th>结束时间</th></tr></thead><tbody id="rows"></tbody></table></div>
+<label>邮箱结果筛选 <select id="attemptFilter"><option value="all">全部</option><option value="success">成功</option><option value="failed">失败（含停止、中断）</option></select></label>
+<p class="hint">下载邮箱 TXT 使用当前结果筛选。历史记录未保存过的失败原因显示“历史记录未记录原因”，不会用账号当前错误替代。</p>
+<div class="table"><table><thead><tr><th>邮箱</th><th>结果</th><th>失败原因</th><th>开始时间</th><th>结束时间</th></tr></thead><tbody id="rows"></tbody></table></div>
 <div class="bar"><button id="previous" type="button" disabled>上一页</button><span id="page">第 1 页 · 每页 100 条</span><button id="next" type="button" disabled>下一页</button></div>
 </section>
 <section>
@@ -150,16 +153,16 @@ function render(batch){
   $('stop').disabled=!['running','stopping'].includes(batch.status)||batch.status==='stopping';
   $('delete').disabled=deleting||['running','stopping'].includes(batch.status);
   if(deleteTarget!==String(batch.id)||['running','stopping'].includes(batch.status))cancelDeletion();
-  $('download').hidden=false;$('download').href=`/api/codex/batches/${batch.id}/emails`;
+  $('download').hidden=false;$('download').href=`/api/codex/batches/${batch.id}/emails?status=${$('attemptFilter').value}`;
   $('rows').replaceChildren();
   for(const row of batch.attempts.slice(0,100)){
     const tr=document.createElement('tr');
-    for(const text of [row.email,labels[row.status]||row.status,row.created_at,row.completed_at||'—']){const td=document.createElement('td');td.textContent=text;tr.appendChild(td);}
+    for(const text of [row.email,labels[row.status]||row.status,row.reason||(['success','running'].includes(row.status)?'—':'历史记录未记录原因'),row.created_at,row.completed_at||'—']){const td=document.createElement('td');td.textContent=text;tr.appendChild(td);}
     $('rows').appendChild(tr);
   }
   nextCursor=batch.attempts.length>100?batch.attempts[99].id:0;
   $('next').disabled=!nextCursor;$('previous').disabled=!cursors.length;
-  $('page').textContent=`第 ${cursors.length+1} 页 · 每页 100 条`;
+  $('page').textContent=`第 ${cursors.length+1} 页 · 每页 100 条`+(batch.filtered_count===undefined?'':` · 当前筛选 ${batch.filtered_count} 条`);
 }
 async function refresh(){
   if(disposed)return;
@@ -186,7 +189,7 @@ async function refresh(){
     history.value=selected;
     if(selected){
       const id=selected, after=cursor;
-      const batch=await api(`/api/codex/batches/${id}?after=${after}&limit=101`);
+      const batch=await api(`/api/codex/batches/${id}?after=${after}&limit=101&status=${$('attemptFilter').value}`);
       if(disposed||revision!==viewRevision||id!==selected||after!==cursor)return;
       const version=JSON.stringify(batch);
       if(detailVersion!==version){render(batch);detailVersion=version;}
@@ -230,6 +233,11 @@ $('historyNext').addEventListener('click',()=>{if(historyPage<historyPages){view
 $('history').addEventListener('change',()=>{viewRevision++;selected=$('history').value;clearDetail();refresh();});
 $('next').addEventListener('click',()=>{if(nextCursor){viewRevision++;cursors.push(cursor);cursor=nextCursor;refresh();}});
 $('previous').addEventListener('click',()=>{if(cursors.length){viewRevision++;cursor=cursors.pop();refresh();}});
+$('attemptFilter').addEventListener('change',()=>{
+  viewRevision++;detailVersion='';resetPage();$('rows').replaceChildren();
+  $('next').disabled=true;$('previous').disabled=true;$('download').hidden=true;
+  $('page').textContent='正在读取筛选结果…';refresh();
+});
 // 排除名单仅在展开/手动刷新时读取，不增加批次轮询负担。
 let exclusionPage=1, exclusionPages=1, exclusionBusy=false;
 function exclusionControls(){
