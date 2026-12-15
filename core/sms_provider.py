@@ -23,6 +23,7 @@ import json
 import logging
 import re
 import math
+import random
 import threading
 import time
 from decimal import Decimal, InvalidOperation
@@ -258,7 +259,7 @@ def _smsbower_number_params(service: str | None, country: str | None) -> dict:
     params = {
         "action": "getNumberV2" if bool(getattr(_cfg, "SMSBOWER_USE_V2", True)) else "getNumber",
         "service": service_code,
-        "country": str(country or _cfg.SMS_COUNTRY or "").strip(),
+        "country": str((_cfg.SMS_COUNTRY if country is None else country) or "").strip(),
     }
     for key, value in (
         ("maxPrice", getattr(_cfg, "SMS_MAX_PRICE", "")),
@@ -557,18 +558,35 @@ def acquire_number(
     own_http = http is None
     http = http or _http()
     try:
-        if _provider() == "local":
+        provider = _provider()
+        if provider == "local":
             from core import local_sms_pool
             number = local_sms_pool.acquire()
             if number is None:
                 raise SmsNoNumbersError("本地号码池暂无可用号码（NO_NUMBERS）")
             return number
-        if _provider() == "tiger":
+        raw_country = country or _cfg.SMS_COUNTRY
+        # H 的显式空值表示不限国家，不能回退到已配置的国家。
+        if provider == "h" and country is not None:
+            raw_country = country
+        raw_country = str(raw_country or "")
+        countries = list(dict.fromkeys(item.strip() for item in raw_country.replace("，", ",").split(",") if item.strip()))
+        if not countries and raw_country.strip():
+            raise SmsProviderError("接码国家列表至少需要一个有效国家代码")
+        if len(countries) > 1:
+            if provider in ("l", "h") and _normalize_phone_digits(getattr(_cfg, f"{provider.upper()}_PHONE_PREFIX", "")):
+                raise SmsProviderError(f"多国家取号请清空 {provider.upper()}_PHONE_PREFIX，并确保接口返回含国家码的完整手机号")
+            country = random.choice(countries)
+            logger.info("[SMS:%s] 本次随机取号国家：%s", provider, country)
+        else:
+            country = countries[0] if countries else ""
+
+        if provider == "tiger":
             service_code = str(service or _cfg.SMS_SERVICE).strip()
             if service_code.lower() in ("openai", "chatgpt"):
                 service_code = "dr"
             params = {"action": "getNumberV2", "service": service_code,
-                      "country": str(country or _cfg.SMS_COUNTRY).strip()}
+                      "country": country}
             max_price = str(_cfg.SMS_MAX_PRICE if _cfg.SMS_MAX_PRICE is not None else "").strip()
             if max_price:
                 try:
@@ -588,7 +606,7 @@ def acquire_number(
             _ACQUIRED_AT[activation_id] = time.time()
             return activation_id, phone
 
-        if _provider() == "smsbower":
+        if provider == "smsbower":
             params, text = _request_smsbower_number(http, _smsbower_number_params(service, country))
             if params["action"] == "getNumberV2":
                 try:
@@ -611,10 +629,10 @@ def acquire_number(
             _ACQUIRED_AT[activation_id] = time.time()
             return activation_id, phone
 
-        if _provider() == "l":
+        if provider == "l":
             payload = {
                 "service": service or _cfg.SMS_SERVICE,
-                "country": country or _cfg.SMS_COUNTRY,
+                "country": country,
             }
             if _cfg.SMS_MAX_PRICE:
                 payload["maxPrice"] = _cfg.SMS_MAX_PRICE
@@ -636,11 +654,11 @@ def acquire_number(
             logger.info(f"[SMS:L] 取号成功：id={activation_id}, phone=+{phone}")
             return activation_id, phone
 
-        if _provider() == "h":
+        if provider == "h":
             # H_API 使用 projectId + country；统一复用 SMS_SERVICE / SMS_COUNTRY，
             # 避免接码平台之间出现重复的“服务/国家”配置。
             project_id = str(service or _cfg.SMS_SERVICE).strip()
-            h_country = str((_cfg.SMS_COUNTRY if country is None else country) or "").strip()
+            h_country = country
             if not project_id:
                 raise SmsProviderError("H projectId 不能为空：请填写 SMS_SERVICE")
             payload = {
@@ -676,7 +694,7 @@ def acquire_number(
         params = {
             "action": "getNumber",
             "service": service or _cfg.SMS_SERVICE,
-            "country": country or _cfg.SMS_COUNTRY,
+            "country": country,
         }
         if _cfg.SMS_MAX_PRICE:
             params["maxPrice"] = _cfg.SMS_MAX_PRICE

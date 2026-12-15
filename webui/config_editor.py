@@ -787,7 +787,7 @@ EDITABLE_FIELDS = [
     },
     {
         "key": "SMS_COUNTRY", "file": "codex.py", "type": "str", "group": "接码平台",
-        "label": "国家代码", "help": "传给接码平台的 country；SMSBower 按其国家表填写，GrizzlySMS 常用美国=187；H 通道留空不限国家（随机国家）",
+        "label": "国家代码", "help": "支持逗号分隔多个国家代码，每次取号随机选择一个，例如 6,10,187（具体代码以当前平台为准）；单个国家保持固定。SMSBower 按其国家表填写，GrizzlySMS 常用美国=187；H 通道留空不限国家（随机国家）。L/H 多国家时须清空固定 PHONE_PREFIX 并由接口返回完整国际号码；本地号池不使用此配置",
     },
     {
         "key": "SMS_SERVICE", "file": "codex.py", "type": "str", "group": "接码平台",
