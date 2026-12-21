@@ -1952,8 +1952,13 @@ def run_codex_oauth(
                 auth_result = _submit_email_otp(session, email_otp)
                 human_delay("api")
 
+        # callback 是登录终态，优先于响应中残留的 MFA/手机号元数据；后续仍校验 code/state。
+        continue_url = _extract_continue_url(auth_result)
+        if _is_redirect_uri(continue_url):
+            early_callback_url = continue_url
+
         # 邮箱验证后仍可能由 Auth 要求 MFA；只有返回 MFA 状态时才提交 TOTP。
-        if not password_login_done and _is_mfa_step(
+        if not early_callback_url and not password_login_done and _is_mfa_step(
             auth_result, _extract_continue_url(auth_result)
         ):
             auth_result = _complete_mfa_if_required(session, email, auth_result)
@@ -1963,7 +1968,7 @@ def run_codex_oauth(
             ) if continue_url else early_callback_url
 
         # 5. 是否需要手机号也完全由 Auth 返回决定，不再因为走过 OTP/密码而固定执行。
-        if _is_phone_step(auth_result):
+        if not early_callback_url and _is_phone_step(auth_result):
             logger.info("[Codex] Auth 明确要求手机号验证，开始接码：%s", email)
             phone_result = _do_phone_verification(session)
             phone_continue = _extract_continue_url(phone_result)
